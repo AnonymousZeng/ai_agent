@@ -1,0 +1,326 @@
+"""原生 Tool Calling 流式 Agent Loop（多步推理、三层记忆注入、引用溯源与无模型降级）。"""
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import json
+import re
+import time
+from typing import Any, AsyncIterator
+
+from app import memory
+from app.db import get_db
+from app.domains import health, knowledge
+from app.llm import LLMError, ModelRouter
+from app.tools import TOOL_REGISTRY, execute_tool_with_policy, openai_tool_schemas
+
+MAX_AGENT_STEPS = 6
+URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def build_system_prompt(user_name: str, memories_text: str, session_summary: str) -> str:
+    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+    summary_block = f"\n\n### 本次长对话前情摘要\n{session_summary}" if session_summary else ""
+    return (
+        f"你是「合家 AI」，{user_name} 的专属个人智能助手。当前本地时间：{now}。\n\n"
+        "### 核心行为准则\n"
+        "1. 像一位聪明、克制、值得信赖的长期搭档一样交流：直奔重点、结构清晰、主动联想但不啰嗦。\n"
+        "2. 积极使用工具完成多步推理：涉及用户收藏的资料/笔记/历史观点时先调用 `search_knowledge`；"
+        "用户提到睡眠、精力、运动、习惯或感受时主动调用 `log_health_entry`；"
+        "需要分析状态规律时调用 `get_health_trends`；用户丢来网页链接并希望记录或解读时调用 `ingest_web_article`。\n"
+        "3. 基于知识库回答时，用 [1]、[2] 标注对应引用来源；若知识库没有依据，诚实说明缺口，绝不编造个人记录。\n"
+        "4. L1 轻量写入工具执行后会给用户提供撤销按钮，请在回复中简明告知已落地的内容；"
+        "L2 高风险操作会生成确认卡，请说明影响并提示用户点击确认。\n"
+        "5. 健康和投资方面不给医疗诊断或具体交易买卖指令，重在规律洞察、决策逻辑推演与风险提示。\n\n"
+        f"### 关于 {user_name} 的长期个人记忆\n{memories_text}"
+        f"{summary_block}"
+    )
+
+
+async def _local_fallback_turn(
+    uid: int,
+    session_id: int,
+    user_text: str,
+    llm_router: ModelRouter,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """尚未配置大模型时的本地实用降级：支持直接抓链接、搜知识库、记睡眠精力。"""
+    tool_trace: list[dict[str, Any]] = []
+    citations: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    ctx = {"llm_router": llm_router, "citations": citations, "session_id": session_id}
+
+    # 1. 检测网页链接直接抓取入库
+    url_match = URL_RE.search(user_text)
+    if url_match:
+        url = url_match.group(0).rstrip(".,，。；;）)")
+        res, act = await execute_tool_with_policy(uid, session_id, "ingest_web_article", {"url": url}, ctx)
+        tool_trace.append({"name": "ingest_web_article", "arguments": {"url": url}, "ok": "error" not in res, "summary": res.get("summary") or res.get("error", "")})
+        if act:
+            actions.append(act)
+        if "error" not in res:
+            d = res["data"]
+            return (
+                f"已抓取并沉淀为知识资料：**{d['title']}**（已建索引 {d['chunk_count']} 段）。\n\n"
+                f"摘要：{d['summary']}\n\n提示：在右上角「设置」配置大模型后，即可解锁深度问答、多步推理与自动记忆。",
+                tool_trace,
+                citations,
+                actions,
+            )
+        return f"抓取链接失败：{res['error']}", tool_trace, citations, actions
+
+    # 2. 检测睡眠/精力记录
+    sleep_m = re.search(r"睡(?:眠|了)?\s*(\d{1,2}(?:\.\d)?)\s*(?:小时|h|H)", user_text)
+    energy_m = re.search(r"精力(?:评分|自评)?\s*([1-5])\s*(?:分|/5)?", user_text)
+    if sleep_m or energy_m:
+        args: dict[str, Any] = {"note": user_text}
+        if sleep_m:
+            args["sleep_hours"] = float(sleep_m.group(1))
+        if energy_m:
+            args["energy"] = int(energy_m.group(1))
+        res, act = await execute_tool_with_policy(uid, session_id, "log_health_entry", args, ctx)
+        tool_trace.append({"name": "log_health_entry", "arguments": args, "ok": "error" not in res, "summary": res.get("summary") or res.get("error", "")})
+        if act:
+            actions.append(act)
+        if "error" not in res:
+            return (
+                f"{res['summary']}。\n\n可在右侧「健康」面板查看趋势图。配置大模型后，我可以结合历史记录为你做深度分析。",
+                tool_trace,
+                citations,
+                actions,
+            )
+
+    # 3. 检索知识库
+    res, _ = await execute_tool_with_policy(uid, session_id, "search_knowledge", {"query": user_text, "limit": 4}, ctx)
+    tool_trace.append({"name": "search_knowledge", "arguments": {"query": user_text}, "ok": True, "summary": res.get("summary", "")})
+    hits = res.get("data", {}).get("results") or []
+    if hits:
+        lines = ["当前尚未配置大模型，已用本地 FTS5 引擎为你检索到以下相关资料：\n"]
+        for h in hits:
+            lines.append(f"- **[{h['ref']}] {h['title']}**：{h['excerpt'][:160]}…")
+        lines.append("\n在「设置」中接入 DeepSeek / OpenAI / 百炼 / 本地 Ollama 后，我将直接基于这些资料进行深度总结与多轮问答。")
+        return "\n".join(lines), tool_trace, citations, actions
+
+    return (
+        "欢迎来到 **合家 AI**。你目前尚未配置大模型，但我已经可以先帮你：\n"
+        "- 直接发送公开网页链接，自动抓取正文并沉淀到知识库\n"
+        "- 发送类似“昨晚睡了7.5小时，精力4分”，自动记入健康追踪\n"
+        "- 在右侧工作区手动管理知识笔记、健康记录与长期记忆\n\n"
+        "前往右上角「设置」配置好模型（支持 DeepSeek / 百炼 / OpenAI / Gemini / 本地 Ollama）后，即可开启完整的多步推理对话体验。",
+        tool_trace,
+        citations,
+        actions,
+    )
+
+
+async def run_agent_turn(
+    uid: int,
+    user_name: str,
+    session_id: int,
+    user_text: str,
+    llm_router: ModelRouter,
+    tier: str = "strong",
+) -> AsyncIterator[dict[str, Any]]:
+    """执行一轮完整的流式 Agent 对话（含多步 Tool Calling、记忆持久化与引用收集）。"""
+    clean_text = user_text.strip()[:8000]
+    if not clean_text:
+        raise ValueError("消息内容不能为空")
+
+    now = int(time.time())
+    async with get_db() as db:
+        cur = await db.execute("SELECT title FROM chat_sessions WHERE id = ? AND uid = ?", (session_id, uid))
+        sess = await cur.fetchone()
+        if not sess:
+            raise ValueError("对话会话不存在")
+        await db.execute(
+            "INSERT INTO chat_messages(session_id, uid, role, content, created_at) VALUES (?, ?, 'user', ?, ?)",
+            (session_id, uid, clean_text, now),
+        )
+        new_title = sess["title"]
+        if new_title == "新对话":
+            new_title = clean_text.replace("\n", " ")[:28]
+            await db.execute(
+                "UPDATE chat_sessions SET title = ?, updated_at = ? WHERE id = ?",
+                (new_title, now, session_id),
+            )
+        else:
+            await db.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+        await db.commit()
+
+    yield {"type": "session", "session_id": session_id, "title": new_title}
+
+    # 无模型配置时优雅降级
+    if not await llm_router.has_chat_model():
+        content, tool_trace, citations, actions = await _local_fallback_turn(uid, session_id, clean_text, llm_router)
+        for tr in tool_trace:
+            yield {"type": "tool_result", **tr}
+        if citations:
+            yield {"type": "citations", "items": citations}
+        yield {"type": "delta", "text": content}
+        msg_id = await _persist_assistant_message(uid, session_id, content, tool_trace, citations, actions)
+        yield {
+            "type": "done",
+            "message_id": msg_id,
+            "content": content,
+            "tool_trace": tool_trace,
+            "citations": citations,
+            "actions": actions,
+            "new_memories": [],
+        }
+        return
+
+    memories_text = await memory.format_memories_for_prompt(uid, max_items=20)
+    session_summary, history = await memory.get_session_context(uid, session_id, max_recent=12)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": build_system_prompt(user_name, memories_text, session_summary)},
+        *history,
+    ]
+
+    tool_schemas = openai_tool_schemas()
+    tool_trace: list[dict[str, Any]] = []
+    citations: list[dict[str, Any]] = []
+    actions: list[dict[str, Any]] = []
+    ctx = {"llm_router": llm_router, "citations": citations, "session_id": session_id}
+
+    final_content = ""
+    try:
+        for step in range(MAX_AGENT_STEPS):
+            turn_content = ""
+            turn_calls: list[dict[str, Any]] = []
+            async for event in llm_router.stream_chat(messages, tools=tool_schemas, tier=tier):
+                if event["type"] == "delta":
+                    turn_content += event["text"]
+                    yield {"type": "delta", "text": event["text"]}
+                elif event["type"] == "assistant_turn":
+                    turn_content = event["content"]
+                    turn_calls = event["tool_calls"]
+
+            if not turn_calls:
+                final_content = turn_content
+                break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": turn_content or "",
+                    "tool_calls": turn_calls,
+                }
+            )
+
+            # 按顺序或并发执行工具调用（L0 可并发，含写操作按序执行保证确定性）
+            for tc in turn_calls:
+                fn = tc.get("function") or {}
+                tname = fn.get("name", "")
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {}
+                except ValueError:
+                    parsed_args = {}
+
+                spec = TOOL_REGISTRY.get(tname)
+                risk = spec.risk_level if spec else "L0"
+                yield {
+                    "type": "tool_start",
+                    "call_id": tc.get("id", ""),
+                    "name": tname,
+                    "risk_level": risk,
+                    "arguments": parsed_args,
+                }
+                result_obj, action_card = await execute_tool_with_policy(
+                    uid=uid,
+                    session_id=session_id,
+                    name=tname,
+                    arguments=parsed_args,
+                    ctx=ctx,
+                )
+                ok = "error" not in result_obj
+                summary_text = result_obj.get("summary") or result_obj.get("message") or result_obj.get("error") or "已完成"
+                trace_entry = {
+                    "call_id": tc.get("id", ""),
+                    "name": tname,
+                    "risk_level": risk,
+                    "arguments": parsed_args,
+                    "ok": ok,
+                    "summary": summary_text,
+                }
+                tool_trace.append(trace_entry)
+                if action_card:
+                    actions.append(action_card)
+                yield {"type": "tool_result", **trace_entry, "action": action_card}
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", ""),
+                        "content": json.dumps(result_obj, ensure_ascii=False)[:12000],
+                    }
+                )
+
+            if citations:
+                dedup = { (c["doc_id"], c["snippet"][:40]): c for c in citations }
+                yield {"type": "citations", "items": list(dedup.values())}
+        else:
+            if not final_content:
+                final_content = "已完成多步工具调用，但模型未输出最终总结，请查看上方工具执行记录或继续追问。"
+                yield {"type": "delta", "text": final_content}
+    except LLMError as exc:
+        err_msg = f"⚠️ {exc}"
+        final_content = (final_content + "\n\n" + err_msg).strip() if final_content else err_msg
+        yield {"type": "error", "error": str(exc)}
+
+    # 去重 citations
+    unique_citations = list({(c["doc_id"], c["snippet"][:40]): c for c in citations}.values())
+    msg_id = await _persist_assistant_message(uid, session_id, final_content, tool_trace, unique_citations, actions)
+
+    # 后台提炼长期记忆与滚动压缩摘要（不阻塞主响应太久，可快速返回或异步执行）
+    new_memories: list[dict[str, Any]] = []
+    if final_content and not final_content.startswith("⚠️"):
+        try:
+            new_memories = await asyncio.wait_for(
+                memory.extract_memories_from_turn(uid, session_id, clean_text, final_content, llm_router),
+                timeout=8.0,
+            )
+        except Exception:
+            new_memories = []
+        asyncio.create_task(memory.maybe_compact_session_summary(uid, session_id, llm_router))
+
+    yield {
+        "type": "done",
+        "message_id": msg_id,
+        "content": final_content,
+        "tool_trace": tool_trace,
+        "citations": unique_citations,
+        "actions": actions,
+        "new_memories": new_memories,
+    }
+
+
+async def _persist_assistant_message(
+    uid: int,
+    session_id: int,
+    content: str,
+    tool_trace: list[dict[str, Any]],
+    citations: list[dict[str, Any]],
+    actions: list[dict[str, Any]],
+) -> int:
+    now = int(time.time())
+    async with get_db() as db:
+        cur = await db.execute(
+            """
+            INSERT INTO chat_messages(session_id, uid, role, content, tool_trace, citations, actions, created_at)
+            VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
+            """,
+            (
+                session_id,
+                uid,
+                content,
+                json.dumps(tool_trace, ensure_ascii=False),
+                json.dumps(citations, ensure_ascii=False),
+                json.dumps(actions, ensure_ascii=False),
+                now,
+            ),
+        )
+        msg_id = cur.lastrowid
+        await db.execute("UPDATE chat_sessions SET updated_at = ? WHERE id = ?", (now, session_id))
+        await db.commit()
+    return msg_id

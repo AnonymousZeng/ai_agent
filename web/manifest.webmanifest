@@ -1,0 +1,10 @@
+{
+  "id": "/",
+  "name": "合家 AI · 个人智能助手",
+  "short_name": "合家 AI",
+  "lang": "zh-CN",
+  "display": "standalone",
+  "start_url": "/",
+  "background_color": "#f6f4ef",
+  "theme_color": "#f6f4ef"
+}

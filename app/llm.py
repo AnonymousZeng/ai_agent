@@ -1,0 +1,259 @@
+"""多模型异步路由器（strong / fast / vision / embedding），支持流式 SSE 与原生 Tool Calling。"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, AsyncIterator
+
+import httpx
+
+from app.config import unprotect_secret
+from app.db import get_db
+
+FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+
+def parse_json_object(raw: str) -> dict[str, Any]:
+    """容错解析模型输出的 JSON（兼容 Markdown 代码围栏与前后说明文字）。"""
+    text = FENCE_RE.sub("", (raw or "").strip()).strip()
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return parsed
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(text[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
+    raise ValueError("模型返回的 JSON 格式无效")
+
+
+class LLMError(RuntimeError):
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+class ModelRouter:
+    """按能力分层（strong / fast / vision / embedding）动态路由 OpenAI 兼容模型。"""
+
+    FALLBACK_ORDER = {
+        "strong": ("strong", "fast"),
+        "fast": ("fast", "strong"),
+        "vision": ("vision", "strong", "fast"),
+        "embedding": ("embedding",),
+    }
+
+    async def load_profiles(self) -> dict[str, dict[str, Any]]:
+        async with get_db() as db:
+            cur = await db.execute("SELECT * FROM model_profiles WHERE enabled = 1")
+            rows = await cur.fetchall()
+        profiles: dict[str, dict[str, Any]] = {}
+        for r in rows:
+            d = dict(r)
+            if not d["base_url"] or not d["model"]:
+                continue
+            d["api_key"] = unprotect_secret(d["secret"])
+            profiles[d["tier"]] = d
+        return profiles
+
+    async def resolve(self, tier: str = "strong") -> dict[str, Any] | None:
+        profiles = await self.load_profiles()
+        for candidate in self.FALLBACK_ORDER.get(tier, (tier,)):
+            if candidate in profiles:
+                return profiles[candidate]
+        return None
+
+    async def has_chat_model(self) -> bool:
+        return (await self.resolve("strong")) is not None
+
+    def _headers(self, profile: dict[str, Any]) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if profile.get("api_key"):
+            headers["Authorization"] = f"Bearer {profile['api_key']}"
+        return headers
+
+    def _endpoint(self, profile: dict[str, Any], suffix: str) -> str:
+        return profile["base_url"].rstrip("/") + suffix
+
+    async def complete_text(
+        self,
+        messages: list[dict[str, Any]],
+        tier: str = "fast",
+        timeout: float = 35.0,
+        temperature: float = 0.4,
+    ) -> str:
+        profile = await self.resolve(tier)
+        if not profile:
+            raise LLMError("尚未配置可用大模型，请先在设置中配置模型接口", 400)
+        payload = {
+            "model": profile["model"],
+            "messages": messages,
+            "temperature": temperature,
+            "stream": False,
+        }
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.post(
+                    self._endpoint(profile, "/chat/completions"),
+                    headers=self._headers(profile),
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                detail = resp.text[:240].strip()
+                raise LLMError(f"模型接口返回 HTTP {resp.status_code}：{detail or '请检查模型名称与密钥'}", 502)
+            data = resp.json()
+            content = data["choices"][0]["message"].get("content") or ""
+            if not isinstance(content, str) or not content.strip():
+                raise LLMError("模型未返回有效文本内容", 502)
+            return content.strip()
+        except LLMError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise LLMError("模型响应超时，请稍后重试", 504) from exc
+        except Exception as exc:
+            raise LLMError(f"模型连接失败：{exc}", 502) from exc
+
+    async def complete_json(
+        self,
+        messages: list[dict[str, Any]],
+        tier: str = "fast",
+        timeout: float = 35.0,
+    ) -> dict[str, Any]:
+        raw = await self.complete_text(messages, tier=tier, timeout=timeout, temperature=0.2)
+        try:
+            return parse_json_object(raw)
+        except ValueError as exc:
+            raise LLMError("模型输出未能解析为合法 JSON", 422) from exc
+
+    async def stream_chat(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tier: str = "strong",
+        timeout: float = 90.0,
+        temperature: float = 0.5,
+    ) -> AsyncIterator[dict[str, Any]]:
+        """流式调用聊天模型，支持增量文本与原生 Tool Calling 片段重组。"""
+        profile = await self.resolve(tier)
+        if not profile:
+            raise LLMError("尚未配置可用大模型，请先在设置中配置模型接口", 400)
+
+        payload: dict[str, Any] = {
+            "model": profile["model"],
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
+
+        content_parts: list[str] = []
+        tool_accum: dict[int, dict[str, Any]] = {}
+
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                async with client.stream(
+                    "POST",
+                    self._endpoint(profile, "/chat/completions"),
+                    headers=self._headers(profile),
+                    json=payload,
+                ) as resp:
+                    if resp.status_code >= 400:
+                        raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:240]
+                        raise LLMError(f"模型接口返回 HTTP {resp.status_code}：{raw_err}", 502)
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except ValueError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        text = delta.get("content")
+                        if text:
+                            content_parts.append(text)
+                            yield {"type": "delta", "text": text}
+                        for tc in delta.get("tool_calls") or []:
+                            idx = int(tc.get("index", 0))
+                            slot = tool_accum.setdefault(
+                                idx,
+                                {
+                                    "id": tc.get("id") or f"call_{idx}",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                },
+                            )
+                            if tc.get("id"):
+                                slot["id"] = tc["id"]
+                            fn = tc.get("function") or {}
+                            if fn.get("name"):
+                                slot["function"]["name"] += fn["name"]
+                            if fn.get("arguments"):
+                                slot["function"]["arguments"] += fn["arguments"]
+        except LLMError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise LLMError("流式生成超时，请稍后重试", 504) from exc
+        except Exception as exc:
+            raise LLMError(f"模型流式连接失败：{exc}", 502) from exc
+
+        ordered_calls = [tool_accum[i] for i in sorted(tool_accum)]
+        yield {
+            "type": "assistant_turn",
+            "content": "".join(content_parts),
+            "tool_calls": ordered_calls,
+        }
+
+    async def embed(self, texts: list[str], timeout: float = 25.0) -> tuple[list[list[float]] | None, str]:
+        """批量生成文本向量；未配置或调用失败时优雅降级返回 None。"""
+        profile = await self.resolve("embedding")
+        if not profile or not texts:
+            return None, ""
+        payload = {"model": profile["model"], "input": [t[:4000] for t in texts]}
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.post(
+                    self._endpoint(profile, "/embeddings"),
+                    headers=self._headers(profile),
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                return None, ""
+            data = resp.json()
+            items = sorted(data.get("data", []), key=lambda x: x.get("index", 0))
+            vectors = [item["embedding"] for item in items if isinstance(item.get("embedding"), list)]
+            if len(vectors) != len(texts):
+                return None, ""
+            return vectors, profile["model"]
+        except Exception:
+            return None, ""
+
+    async def test_tier(self, tier: str) -> dict[str, Any]:
+        profile = await self.resolve(tier)
+        if not profile or profile["tier"] != tier:
+            raise LLMError(f"尚未配置 {tier} 模型档位", 400)
+        if tier == "embedding":
+            vecs, model_name = await self.embed(["连接测试"])
+            if not vecs:
+                raise LLMError("向量模型测试失败，请检查模型名称与接口地址", 502)
+            return {"ok": True, "tier": tier, "model": model_name, "dims": len(vecs[0])}
+        reply = await self.complete_text(
+            [{"role": "user", "content": "请只回复：OK"}],
+            tier=tier,
+            timeout=20.0,
+        )
+        return {"ok": True, "tier": tier, "model": profile["model"], "reply": reply[:60]}
+
+
+llm_router = ModelRouter()
