@@ -1,4 +1,4 @@
-/** 前端集中状态 */
+/** 前端集中状态（V2 主动智能体 + 全场景） */
 
 export const store = {
   initialized: false,
@@ -9,15 +9,25 @@ export const store = {
   messages: [],
   streaming: false,
   tier: 'strong',
-  wsTab: 'knowledge', // knowledge | health | memory | settings
+  wsTab: 'proactive', // proactive | knowledge | study | invest | health | memory | settings
   mobilePane: 'chat', // chat | workspace
   sidebarOpen: false,
+  // V2 数据
+  proactive: { tasks: [], watch_sources: [], scheduled_jobs: [], notifications: [], unread_count: 0 },
   docs: [],
   searchHits: null,
+  study: { goals: [], due_cards: [], cards: [] },
+  invest: { theses: [], upcoming: [] },
   healthAnalytics: null,
   healthLogs: [],
   healthDays: 14,
+  healthProfiles: [],
+  healthEvents: [],
+  healthUpcoming: [],
+  activeProfileId: null,
   memories: [],
   memoryKinds: {},
   modelSettings: null,
+  searchSettings: null,
+  feishuConfig: null,
 };

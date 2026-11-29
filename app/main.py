@@ -1,24 +1,37 @@
-"""FastAPI 主入口：生命周期管理、安全响应头、健康检查与静态 PWA 托管。"""
+"""FastAPI 主入口：生命周期管理（含常驻主动心跳调度器）、安全响应头、健康检查与静态 PWA 托管。"""
 from __future__ import annotations
 
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.autonomous import proactive_heartbeat_loop
 from app.config import WEB_DIR, is_https_enabled
 from app.db import get_db, init_db
-from app.routes import auth, chat, health, knowledge, memory, settings
+from app.llm import llm_router
+from app.routes import auth, channels, chat, health, invest, knowledge, memory, proactive, settings, study
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_db()
-    yield
+    stop_event = asyncio.Event()
+    heartbeat_task = asyncio.create_task(proactive_heartbeat_loop(llm_router, stop_event))
+    try:
+        yield
+    finally:
+        stop_event.set()
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
+        except asyncio.CancelledError:
+            pass
 
 
-app = FastAPI(title="合家 AI · 个人智能助手", version="0.1.0", lifespan=lifespan)
+app = FastAPI(title="合家 AI · 主动个人智能体", version="0.2.0", lifespan=lifespan)
 
 
 @app.middleware("http")
@@ -42,9 +55,13 @@ async def security_headers(request: Request, call_next) -> Response:
 
 app.include_router(auth.router)
 app.include_router(chat.router)
+app.include_router(proactive.router)
 app.include_router(knowledge.router)
+app.include_router(study.router)
+app.include_router(invest.router)
 app.include_router(health.router)
 app.include_router(memory.router)
+app.include_router(channels.router)
 app.include_router(settings.router)
 
 

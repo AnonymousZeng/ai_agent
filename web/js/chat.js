@@ -4,7 +4,8 @@ import { store } from './state.js';
 
 export function renderChatHTML() {
   const current = store.sessions.find((s) => s.id === store.activeSessionId);
-  const title = current ? current.title : '合家 AI 对话';
+  const title = current ? current.title : '合家 AI · 主动智能体';
+  const runningCount = (store.proactive?.tasks || []).filter((t) => t.status === 'running').length;
 
   const bodyHTML = store.messages.length
     ? store.messages.map(renderMessageHTML).join('')
@@ -12,14 +13,14 @@ export function renderChatHTML() {
         <h1>你好，${esc(store.user?.name || '')}</h1>
         <p class="sub">${
           store.hasModel
-            ? '发链接沉淀资料、提问个人知识库、一句话记睡眠精力，或直接展开深度讨论。'
-            : '尚未配置大模型：你可以先发网页链接入库、记睡眠精力，或到右侧「设置」接入模型。'
+            ? '不仅能聊，更能主动替你干活：直接派发后台深度调研、设定每天自动推飞书的晨报，或管理个人学习、投资与小朋友健康档案。'
+            : '请先在右侧「设置」中配置 DeepSeek 或其他模型 API Key，即可解锁自主深度调研与全场景工具调用。'
         }</p>
         <div class="quick-chips">
-          <button type="button" class="chip" data-prompt="帮我分析我最近两周的睡眠和精力趋势，给点调整建议">分析近两周状态趋势</button>
-          <button type="button" class="chip" data-prompt="昨晚睡了7.5小时，今天精力4分，晚上慢跑30分钟，帮我记下来">一句话记录今日健康</button>
-          <button type="button" class="chip" data-prompt="查一下我的知识库里有哪些核心笔记，帮我梳理一下">梳理我的知识库</button>
-          <button type="button" class="chip" data-prompt="请记住：我偏好简洁有结构的回答，且正在系统学习 AI Agent 与价值投资">写入我的个人偏好</button>
+          <button type="button" class="chip" data-prompt="帮我启动一个后台深度调研任务：调研儿童科学护眼与近视防控最新权威指南，整理成家庭可执行清单并推到飞书">后台深度调研 + 推飞书</button>
+          <button type="button" class="chip" data-prompt="帮我创建一个每天早上 7:30 自动运行的每日晨报定时任务，汇总我的信息雷达、到期学习卡、健康与投资提醒并推送到飞书">设每天 7:30 自动晨报</button>
+          <button type="button" class="chip" data-prompt="帮我家小朋友建一份健康档案，先问我需要记录哪些基础信息（出生日期、过敏史、常用医院等）">建立小朋友健康档案</button>
+          <button type="button" class="chip" data-prompt="查看我今天到期的学习复习卡，直接出一道题考考我">开始今日学习抽考</button>
         </div>
       </div>`;
 
@@ -28,6 +29,7 @@ export function renderChatHTML() {
       <div class="row" style="min-width:0">
         <button type="button" class="icon-btn mobile-only" id="toggleSidebar" aria-label="会话列表">☰</button>
         <h2>${esc(title)}</h2>
+        ${runningCount ? `<button type="button" class="badge" data-jump-ws="proactive">⚡ ${runningCount} 项后台执行中</button>` : ''}
       </div>
       <div class="tier-switch" title="选择模型能力档位">
         <button type="button" class="${store.tier === 'strong' ? 'on' : ''}" data-tier="strong">深度</button>
@@ -37,8 +39,8 @@ export function renderChatHTML() {
     <div class="messages" id="messagesList">${bodyHTML}</div>
     <div class="composer-wrap">
       <form class="composer" id="chatForm">
-        <textarea id="chatInput" rows="1" placeholder="输入问题、粘贴网页链接、记录今天状态…（Enter 发送，Shift+Enter 换行）" ${store.streaming ? 'disabled' : ''}></textarea>
-        <button type="submit" class="btn primary" ${store.streaming ? 'disabled' : ''}>${store.streaming ? '思考中…' : '发送'}</button>
+        <textarea id="chatInput" rows="1" placeholder="直接派活：调研某主题、设每日晨报、记小朋友发烧用药、复盘投资…（Enter 发送）" ${store.streaming ? 'disabled' : ''}></textarea>
+        <button type="submit" class="btn primary" ${store.streaming ? 'disabled' : ''}>${store.streaming ? '执行中…' : '发送'}</button>
       </form>
     </div>
   `;
@@ -50,7 +52,7 @@ function renderMessageHTML(msg) {
   }
   const traceHTML = msg.tool_trace?.length
     ? `<details class="trace-box">
-        <summary>调用了 ${msg.tool_trace.length} 步工具</summary>
+        <summary>自主调用了 ${msg.tool_trace.length} 步工具</summary>
         ${msg.tool_trace
           .map(
             (t) => `<div class="trace-item">
@@ -75,7 +77,7 @@ function renderMessageHTML(msg) {
         .join('')}</div>`
     : '';
 
-  const contentHTML = msg.content ? renderMarkdown(msg.content) : '<span class="sub">正在思考并检索信息…</span>';
+  const contentHTML = msg.content ? renderMarkdown(msg.content) : '<span class="sub">正在规划并调用工具…</span>';
 
   return `
     <div class="msg assistant">
@@ -115,7 +117,7 @@ export async function openDocPreview(docId) {
       `<div class="stack">
         <div class="sub">${esc(doc.tags || '无标签')}${doc.source_url ? ` · <a href="${esc(doc.source_url)}" target="_blank" rel="noopener noreferrer">打开来源 ↗</a>` : ''}</div>
         ${doc.summary ? `<div class="insight-pill">${esc(doc.summary)}</div>` : ''}
-        <div class="card" style="white-space:pre-wrap;max-height:52vh;overflow:auto">${esc(doc.raw_content)}</div>
+        <div class="card" style="max-height:56vh;overflow:auto">${renderMarkdown(doc.raw_content)}</div>
       </div>`
     );
   } catch (err) {

@@ -1,0 +1,144 @@
+"""主动智能路由：后台深度调研任务、每日晨报、信息雷达、定时心跳与站内消息中心。"""
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from app import autonomous
+from app.auth import get_current_user
+from app.llm import llm_router
+
+router = APIRouter(prefix="/api/proactive", tags=["proactive"])
+
+
+class StartTaskPayload(BaseModel):
+    task_type: str = Field(default="deep_research")
+    title: str = Field(min_length=1, max_length=100)
+    goal: str = Field(min_length=1, max_length=2000)
+    notify_feishu: bool = True
+
+
+class WatchSourcePayload(BaseModel):
+    kind: str = Field(default="keyword")
+    name: str = Field(min_length=1, max_length=60)
+    target: str = Field(min_length=1, max_length=400)
+    topic: str = Field(default="general", max_length=40)
+
+
+class ScheduledJobPayload(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    job_type: str = Field(default="briefing")
+    cron_expr: str = Field(min_length=9, max_length=60)
+    prompt: str = Field(default="", max_length=1200)
+    notify_feishu: bool = True
+
+
+class ToggleJobPayload(BaseModel):
+    enabled: bool
+
+
+@router.get("/overview")
+async def proactive_overview(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    tasks = await autonomous.list_tasks(user["id"], limit=20)
+    sources = await autonomous.list_watch_sources(user["id"])
+    jobs = await autonomous.list_scheduled_jobs(user["id"])
+    notifs, unread = await autonomous.list_notifications(user["id"], limit=30)
+    return {
+        "tasks": tasks,
+        "watch_sources": sources,
+        "scheduled_jobs": jobs,
+        "notifications": notifs,
+        "unread_count": unread,
+    }
+
+
+@router.post("/tasks")
+async def create_task_route(
+    payload: StartTaskPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    task = await autonomous.start_background_task(
+        uid=user["id"],
+        task_type=payload.task_type,
+        title=payload.title,
+        goal=payload.goal,
+        llm_router=llm_router,
+        notify_feishu=payload.notify_feishu,
+    )
+    return {"task": task}
+
+
+@router.get("/tasks/{task_id}")
+async def get_task_route(task_id: str, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    task = await autonomous.get_task(user["id"], task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"task": task}
+
+
+@router.post("/watch")
+async def add_watch_route(
+    payload: WatchSourcePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        src = await autonomous.add_watch_source(user["id"], payload.kind, payload.name, payload.target, payload.topic)
+        return {"source": src}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.delete("/watch/{source_id}")
+async def delete_watch_route(source_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not await autonomous.delete_watch_source(user["id"], source_id):
+        raise HTTPException(status_code=404, detail="订阅源不存在")
+    return {"ok": True}
+
+
+@router.post("/jobs")
+async def create_job_route(
+    payload: ScheduledJobPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        job = await autonomous.create_scheduled_job(
+            uid=user["id"],
+            name=payload.name,
+            job_type=payload.job_type,
+            cron_expr=payload.cron_expr,
+            prompt=payload.prompt,
+            notify_feishu=payload.notify_feishu,
+        )
+        return {"job": job}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/jobs/{job_id}/toggle")
+async def toggle_job_route(
+    job_id: int,
+    payload: ToggleJobPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    job = await autonomous.toggle_scheduled_job(user["id"], job_id, payload.enabled)
+    if not job:
+        raise HTTPException(status_code=404, detail="定时任务不存在")
+    return {"job": job}
+
+
+@router.delete("/jobs/{job_id}")
+async def delete_job_route(job_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not await autonomous.delete_scheduled_job(user["id"], job_id):
+        raise HTTPException(status_code=404, detail="定时任务不存在")
+    return {"ok": True}
+
+
+@router.post("/notifications/read")
+async def mark_read_route(
+    notification_id: int | None = None,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    await autonomous.mark_notifications_read(user["id"], notification_id)
+    return {"ok": True}

@@ -1,17 +1,28 @@
-/** 应用引导、鉴权、全局事件协调与响应式布局 */
-import { api, closeModal, esc, toast } from './api.js';
+/** 应用引导、鉴权、全局事件协调与后台任务轮询（V2 主动智能体） */
+import { api, closeModal, esc, openModal, renderMarkdown, toast } from './api.js';
 import { openDocPreview, renderChatHTML, scrollToBottom, sendChatMessage } from './chat.js';
 import { store } from './state.js';
 import {
   openChangePasswordModal,
+  openDeepResearchModal,
   openHealthModal,
   openIngestUrlModal,
+  openInvestReviewModal,
+  openNewCardModal,
+  openNewEventModal,
+  openNewGoalModal,
+  openNewJobModal,
   openNewMemoryModal,
   openNewNoteModal,
+  openNewProfileModal,
+  openNewThesisModal,
+  openNewWatchModal,
+  openQuizCardModal,
   renderWorkspaceHTML,
 } from './workspace.js';
 
 document.getElementById('modalClose').onclick = closeModal;
+let pollTimer = null;
 
 async function boot() {
   try {
@@ -25,6 +36,7 @@ async function boot() {
     }
     await loadAllData();
     renderAll();
+    ensureTaskPoller();
   } catch (err) {
     document.getElementById('app').innerHTML = `<div class="boot">连接服务失败：${esc(err.message)}</div>`;
   }
@@ -36,21 +48,11 @@ function renderAuth() {
     <div class="auth-wrap">
       <div class="auth-card">
         <div class="brand-row"><span class="brand-mark">合</span><span>合家 AI</span></div>
-        <h1>${isSetup ? '创建你的个人助手' : '欢迎回来'}</h1>
-        <p class="sub">${
-          isSetup
-            ? '设置一个本地账号，数据与长期记忆完全保存在你自己的数据库中。'
-            : '登录后继续你的对话、知识库与个人记忆。'
-        }</p>
+        <h1>${isSetup ? '创建你的个人智能体' : '欢迎回来'}</h1>
+        <p class="sub">${isSetup ? '设置本地账号，数据、长期记忆与主动任务完全归你掌控。' : '登录后查看主动晨报、后台调研、学习陪练与家人健康档案。'}</p>
         <form id="authForm" class="stack">
-          <div>
-            <label for="authName">你的称呼</label>
-            <input id="authName" required maxlength="32" autocomplete="username" placeholder="例如：阿明" />
-          </div>
-          <div>
-            <label for="authPw">密码（至少 8 位）</label>
-            <input id="authPw" type="password" required minlength="8" maxlength="150" autocomplete="${isSetup ? 'new-password' : 'current-password'}" />
-          </div>
+          <div><label for="authName">你的称呼</label><input id="authName" required maxlength="32" autocomplete="username" placeholder="例如：阿明" /></div>
+          <div><label for="authPw">密码（至少 8 位）</label><input id="authPw" type="password" required minlength="8" maxlength="150" autocomplete="${isSetup ? 'new-password' : 'current-password'}" /></div>
           <div class="error-text" id="authError"></div>
           <button type="submit" class="btn primary" style="width:100%;padding:11px">${isSetup ? '初始化并进入' : '登录'}</button>
         </form>
@@ -64,15 +66,13 @@ function renderAuth() {
     try {
       const res = await api(isSetup ? '/auth/setup' : '/auth/login', {
         method: 'POST',
-        body: {
-          name: document.getElementById('authName').value,
-          password: document.getElementById('authPw').value,
-        },
+        body: { name: document.getElementById('authName').value, password: document.getElementById('authPw').value },
       });
       store.user = res.user;
       store.initialized = true;
       await loadAllData();
       renderAll();
+      ensureTaskPoller();
     } catch (err) {
       errEl.textContent = err.message;
     }
@@ -80,23 +80,8 @@ function renderAuth() {
 }
 
 async function loadAllData() {
-  const [sessRes, docsRes, healthAnalytics, healthLogs, memRes, modelRes] = await Promise.all([
-    api('/chat/sessions'),
-    api('/knowledge/docs'),
-    api(`/health/analytics?days=${store.healthDays}`),
-    api('/health/logs'),
-    api('/memory'),
-    api('/settings/models'),
-  ]);
+  const [sessRes] = await Promise.all([api('/chat/sessions'), refreshWorkspace()]);
   store.sessions = sessRes.sessions || [];
-  store.docs = docsRes.docs || [];
-  store.healthAnalytics = healthAnalytics;
-  store.healthLogs = healthLogs.logs || [];
-  store.memories = memRes.memories || [];
-  store.memoryKinds = memRes.kinds || {};
-  store.modelSettings = modelRes;
-  store.hasModel = (modelRes.profiles || []).some((p) => (p.tier === 'strong' || p.tier === 'fast') && p.enabled && p.model);
-
   if (store.sessions.length && !store.activeSessionId) {
     store.activeSessionId = store.sessions[0].id;
     await loadSessionMessages(store.activeSessionId);
@@ -104,20 +89,60 @@ async function loadAllData() {
 }
 
 async function refreshWorkspace() {
-  const [docsRes, healthAnalytics, healthLogs, memRes, modelRes] = await Promise.all([
-    api('/knowledge/docs'),
-    api(`/health/analytics?days=${store.healthDays}`),
-    api('/health/logs'),
-    api('/memory'),
-    api('/settings/models'),
-  ]);
+  const [proactive, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
+    await Promise.all([
+      api('/proactive/overview'),
+      api('/knowledge/docs'),
+      api('/study/overview'),
+      api('/invest/theses'),
+      api(`/health/analytics?days=${store.healthDays}`),
+      api('/health/logs'),
+      api('/health/profiles'),
+      api('/health/events'),
+      api('/memory'),
+      api('/settings/models'),
+      api('/settings/search'),
+      api('/channels/feishu'),
+    ]);
+  store.proactive = proactive;
   store.docs = docsRes.docs || [];
+  store.study = studyRes;
+  store.invest = investRes;
   store.healthAnalytics = healthAnalytics;
   store.healthLogs = healthLogs.logs || [];
+  store.healthProfiles = profRes.profiles || [];
+  if (!store.activeProfileId && store.healthProfiles.length) store.activeProfileId = store.healthProfiles[0].id;
+  store.healthEvents = evRes.events || [];
+  store.healthUpcoming = evRes.upcoming || [];
   store.memories = memRes.memories || [];
   store.memoryKinds = memRes.kinds || {};
   store.modelSettings = modelRes;
+  store.searchSettings = searchRes;
+  store.feishuConfig = feishuRes.feishu || {};
   store.hasModel = (modelRes.profiles || []).some((p) => (p.tier === 'strong' || p.tier === 'fast') && p.enabled && p.model);
+  ensureTaskPoller();
+}
+
+function ensureTaskPoller() {
+  const hasRunning = (store.proactive?.tasks || []).some((t) => t.status === 'running');
+  if (hasRunning && !pollTimer) {
+    pollTimer = setInterval(async () => {
+      if (!store.user || store.streaming) return;
+      try {
+        const prevRunning = (store.proactive?.tasks || []).some((t) => t.status === 'running');
+        store.proactive = await api('/proactive/overview');
+        const stillRunning = (store.proactive?.tasks || []).some((t) => t.status === 'running');
+        if (prevRunning && !stillRunning) {
+          await refreshWorkspace();
+          toast('后台自主任务已完成');
+        }
+        renderWorkspaceOnly();
+      } catch {}
+    }, 4000);
+  } else if (!hasRunning && pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
 }
 
 async function loadSessionMessages(sessionId) {
@@ -126,6 +151,7 @@ async function loadSessionMessages(sessionId) {
 }
 
 function renderSidebarHTML() {
+  const unread = store.proactive?.unread_count || 0;
   return `
     <div class="sidebar-head">
       <div class="brand-row"><span class="brand-mark">合</span><span>合家 AI</span></div>
@@ -142,17 +168,18 @@ function renderSidebarHTML() {
                 </div>`
               )
               .join('')
-          : '<div class="sub" style="padding:12px">点击「＋ 新对话」开始交流</div>'
+          : '<div class="sub" style="padding:12px">点击「＋ 新对话」开始派活</div>'
       }
     </div>
     <div class="sidebar-foot">
-      <span>${esc(store.user?.name || '')}</span>
+      <span>${esc(store.user?.name || '')}${unread ? ` · ${unread}未读` : ''}</span>
       <span class="badge ${store.hasModel ? '' : 'warn'}">${store.hasModel ? 'AI 就绪' : '待配模型'}</span>
     </div>
   `;
 }
 
 function renderAll() {
+  const unread = store.proactive?.unread_count || 0;
   document.getElementById('app').innerHTML = `
     <div class="shell">
       <aside class="sidebar ${store.sidebarOpen ? 'open' : ''}" id="sidebar">${renderSidebarHTML()}</aside>
@@ -160,10 +187,10 @@ function renderAll() {
       <section class="workspace ${store.mobilePane !== 'workspace' ? 'mobile-hidden' : ''}" id="workspace">${renderWorkspaceHTML()}</section>
       <nav class="mobile-nav">
         <button type="button" class="${store.mobilePane === 'chat' ? 'on' : ''}" data-mob="chat">对话</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'knowledge' ? 'on' : ''}" data-mob="knowledge">知识</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'proactive' ? 'on' : ''}" data-mob="proactive">主动${unread ? `(${unread})` : ''}</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'study' ? 'on' : ''}" data-mob="study">学习</button>
         <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'health' ? 'on' : ''}" data-mob="health">健康</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'memory' ? 'on' : ''}" data-mob="memory">记忆</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'settings' ? 'on' : ''}" data-mob="settings">设置</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && !['proactive', 'study', 'health'].includes(store.wsTab) ? 'on' : ''}" data-mob="settings">工作台</button>
       </nav>
     </div>
   `;
@@ -178,6 +205,13 @@ function renderChatOnly() {
   const nextInput = document.getElementById('chatInput');
   if (nextInput && inputVal) nextInput.value = inputVal;
   bindChatEvents();
+}
+
+function renderWorkspaceOnly() {
+  const el = document.getElementById('workspace');
+  if (!el) return;
+  el.innerHTML = renderWorkspaceHTML();
+  bindWorkspaceForms();
 }
 
 const hooks = { renderAll, renderChatOnly, refreshWorkspace };
@@ -208,22 +242,7 @@ function bindChatEvents() {
   }
 }
 
-function bindEvents() {
-  bindChatEvents();
-
-  const newChatBtn = document.getElementById('newChatBtn');
-  if (newChatBtn) {
-    newChatBtn.onclick = async () => {
-      const res = await api('/chat/sessions', { method: 'POST', body: { title: '新对话' } });
-      store.sessions.unshift(res.session);
-      store.activeSessionId = res.session.id;
-      store.messages = [];
-      store.sidebarOpen = false;
-      store.mobilePane = 'chat';
-      renderAll();
-    };
-  }
-
+function bindWorkspaceForms() {
   const kbSearchForm = document.getElementById('kbSearchForm');
   if (kbSearchForm) {
     kbSearchForm.onsubmit = async (e) => {
@@ -233,7 +252,52 @@ function bindEvents() {
       try {
         const res = await api('/knowledge/search', { method: 'POST', body: { query: q, limit: 6 } });
         store.searchHits = res.hits || [];
+        renderWorkspaceOnly();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+
+  const feishuForm = document.getElementById('feishuForm');
+  if (feishuForm) {
+    feishuForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(feishuForm);
+      try {
+        await api('/channels/feishu', {
+          method: 'PUT',
+          body: {
+            enabled: feishuForm.querySelector('input[name="enabled"]').checked,
+            webhook_url: fd.get('webhook_url') || '',
+            webhook_secret: fd.get('webhook_secret') || '',
+            app_id: fd.get('app_id') || '',
+            app_secret: fd.get('app_secret') || '',
+            verification_token: fd.get('verification_token') || '',
+          },
+        });
+        await refreshWorkspace();
+        toast('飞书配置已保存');
         renderAll();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  }
+
+  const searchForm = document.getElementById('searchForm');
+  if (searchForm) {
+    searchForm.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(searchForm);
+      try {
+        await api('/settings/search', {
+          method: 'PUT',
+          body: { provider: fd.get('provider'), api_key: fd.get('api_key') || '', enabled: true },
+        });
+        await refreshWorkspace();
+        toast('联网搜索引擎已更新');
+        renderWorkspaceOnly();
       } catch (err) {
         toast(err.message);
       }
@@ -274,10 +338,28 @@ function bindEvents() {
   });
 }
 
+function bindEvents() {
+  bindChatEvents();
+  bindWorkspaceForms();
+  const newChatBtn = document.getElementById('newChatBtn');
+  if (newChatBtn) {
+    newChatBtn.onclick = async () => {
+      const res = await api('/chat/sessions', { method: 'POST', body: { title: '新对话' } });
+      store.sessions.unshift(res.session);
+      store.activeSessionId = res.session.id;
+      store.messages = [];
+      store.sidebarOpen = false;
+      store.mobilePane = 'chat';
+      renderAll();
+    };
+  }
+}
+
 document.addEventListener('click', async (e) => {
   const target = e.target.closest('button, [data-select-sess]');
   if (!target) return;
 
+  // 会话管理
   if (target.dataset.delSess) {
     e.stopPropagation();
     const sid = Number(target.dataset.delSess);
@@ -290,7 +372,6 @@ document.addEventListener('click', async (e) => {
     renderAll();
     return;
   }
-
   if (target.dataset.selectSess) {
     const sid = Number(target.dataset.selectSess);
     store.activeSessionId = sid;
@@ -301,211 +382,140 @@ document.addEventListener('click', async (e) => {
     scrollToBottom();
     return;
   }
-
-  if (target.dataset.tier) {
-    store.tier = target.dataset.tier;
-    renderChatOnly();
-    return;
-  }
-
-  if (target.dataset.prompt) {
-    sendChatMessage(target.dataset.prompt, hooks);
-    return;
-  }
-
-  if (target.dataset.wsTab) {
-    store.wsTab = target.dataset.wsTab;
-    renderAll();
-    return;
-  }
-
+  if (target.dataset.tier) { store.tier = target.dataset.tier; renderChatOnly(); return; }
+  if (target.dataset.prompt) { sendChatMessage(target.dataset.prompt, hooks); return; }
+  if (target.dataset.jumpWs) { store.wsTab = target.dataset.jumpWs; store.mobilePane = 'workspace'; renderAll(); return; }
+  if (target.dataset.wsTab) { store.wsTab = target.dataset.wsTab; renderAll(); return; }
   if (target.dataset.mob) {
     const m = target.dataset.mob;
     if (m === 'chat') store.mobilePane = 'chat';
-    else {
-      store.mobilePane = 'workspace';
-      store.wsTab = m;
-    }
+    else { store.mobilePane = 'workspace'; store.wsTab = m; }
     store.sidebarOpen = false;
     renderAll();
     return;
   }
 
-  if (target.dataset.openDoc) {
-    await openDocPreview(Number(target.dataset.openDoc));
-    return;
-  }
-
-  if (target.dataset.askDoc) {
-    store.mobilePane = 'chat';
-    renderAll();
-    sendChatMessage(`请结合我的知识库资料《${target.dataset.askDoc}》，提炼最关键的 3 个要点和可执行建议。`, hooks);
-    return;
-  }
-
-  if (target.dataset.editDoc) {
-    const { doc } = await api(`/knowledge/docs/${target.dataset.editDoc}`);
-    openNewNoteModal(doc, async () => {
-      await refreshWorkspace();
-      renderAll();
-    });
-    return;
-  }
-
-  if (target.dataset.delDoc) {
-    if (!confirm('确认删除这篇知识资料？')) return;
-    await api(`/knowledge/docs/${target.dataset.delDoc}`, { method: 'DELETE' });
-    await refreshWorkspace();
-    toast('资料已删除');
-    renderAll();
-    return;
-  }
-
-  if (target.id === 'clearKbSearch') {
-    store.searchHits = null;
-    renderAll();
-    return;
-  }
-
-  if (target.id === 'openNewNote') {
-    openNewNoteModal(null, async () => {
-      await refreshWorkspace();
-      renderAll();
-    });
-    return;
-  }
-
-  if (target.id === 'openIngestUrl') {
-    openIngestUrlModal(async () => {
-      await refreshWorkspace();
-      renderAll();
-    });
-    return;
-  }
-
-  if (target.id === 'openHealthForm') {
-    openHealthModal(async () => {
-      await refreshWorkspace();
-      renderAll();
-    });
-    return;
-  }
-
-  if (target.dataset.hdays) {
-    store.healthDays = Number(target.dataset.hdays);
-    await refreshWorkspace();
-    renderAll();
-    return;
-  }
-
-  if (target.dataset.delHealth) {
-    await api(`/health/logs/${target.dataset.delHealth}`, { method: 'DELETE' });
-    await refreshWorkspace();
-    toast('记录已删除');
-    renderAll();
-    return;
-  }
-
-  if (target.id === 'openNewMemory') {
-    openNewMemoryModal(async () => {
-      await refreshWorkspace();
-      renderAll();
-    });
-    return;
-  }
-
-  if (target.dataset.pinMem) {
-    const mid = Number(target.dataset.pinMem);
-    const pinned = target.dataset.pinned !== '1';
-    await api(`/memory/${mid}`, { method: 'PUT', body: { pinned } });
-    await refreshWorkspace();
-    renderAll();
-    return;
-  }
-
-  if (target.dataset.delMem) {
-    await api(`/memory/${target.dataset.delMem}`, { method: 'DELETE' });
-    await refreshWorkspace();
-    toast('记忆已删除');
-    renderAll();
-    return;
-  }
-
-  if (target.dataset.undoAct) {
-    try {
-      const res = await api(`/chat/actions/${target.dataset.undoAct}/undo`, { method: 'POST' });
-      toast(res.summary || '已撤销');
-      await loadSessionMessages(store.activeSessionId);
-      await refreshWorkspace();
-      renderAll();
-    } catch (err) {
-      toast(err.message);
-    }
-    return;
-  }
-
-  if (target.dataset.confirmAct) {
-    try {
-      const res = await api(`/chat/actions/${target.dataset.confirmAct}/confirm`, { method: 'POST' });
-      toast(res.summary || '已确认执行');
-      await loadSessionMessages(store.activeSessionId);
-      await refreshWorkspace();
-      renderAll();
-    } catch (err) {
-      toast(err.message);
-    }
-    return;
-  }
-
-  if (target.dataset.cancelAct) {
-    await api(`/chat/actions/${target.dataset.cancelAct}/cancel`, { method: 'POST' });
-    toast('已取消该操作');
-    await loadSessionMessages(store.activeSessionId);
-    renderAll();
-    return;
-  }
-
-  if (target.dataset.testTier) {
+  // 主动引擎事件
+  if (target.id === 'runBriefingNow') {
     target.disabled = true;
     try {
-      const res = await api(`/settings/models/${target.dataset.testTier}/test`, { method: 'POST' });
-      toast(`连接成功：${res.model}${res.dims ? `（${res.dims} 维向量）` : ''}`);
-    } catch (err) {
-      toast(err.message);
-    } finally {
-      target.disabled = false;
+      await api('/proactive/tasks', { method: 'POST', body: { task_type: 'briefing', title: '今日主动晨报', goal: '生成今日晨报与守望巡检', notify_feishu: true } });
+      toast('已启动晨报巡检，完成后自动推送飞书');
+      await refreshWorkspace();
+      renderAll();
+    } catch (err) { toast(err.message); target.disabled = false; }
+    return;
+  }
+  if (target.id === 'openDeepResearch') { openDeepResearchModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openNewJob') { openNewJobModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openNewWatch') { openNewWatchModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.dataset.viewTask) {
+    const t = (store.proactive?.tasks || []).find((x) => x.id === target.dataset.viewTask);
+    if (t) openModal(t.title, `<div class="card" style="max-height:66vh;overflow:auto">${renderMarkdown(t.result_markdown)}</div>`);
+    return;
+  }
+  if (target.dataset.viewNotif) {
+    const nid = Number(target.dataset.viewNotif);
+    const n = (store.proactive?.notifications || []).find((x) => x.id === nid);
+    if (n) {
+      openModal(n.title, `<div class="card" style="max-height:66vh;overflow:auto">${renderMarkdown(n.body)}</div>`);
+      if (!n.read) { await api(`/proactive/notifications/read?notification_id=${nid}`, { method: 'POST' }); await refreshWorkspace(); renderAll(); }
     }
     return;
   }
+  if (target.id === 'markAllRead') { await api('/proactive/notifications/read', { method: 'POST' }); await refreshWorkspace(); renderAll(); return; }
+  if (target.dataset.toggleJob) {
+    await api(`/proactive/jobs/${target.dataset.toggleJob}/toggle`, { method: 'PUT', body: { enabled: target.dataset.enabled !== '1' } });
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
+  if (target.dataset.delJob) { await api(`/proactive/jobs/${target.dataset.delJob}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.dataset.delWatch) { await api(`/proactive/watch/${target.dataset.delWatch}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
 
-  if (target.dataset.clearTier) {
-    if (!confirm(`确认清除 ${target.dataset.clearTier} 模型配置？`)) return;
-    await api(`/settings/models/${target.dataset.clearTier}`, { method: 'DELETE' });
-    await refreshWorkspace();
-    toast('已清除模型配置');
-    renderAll();
+  // 知识库事件
+  if (target.dataset.openDoc) { await openDocPreview(Number(target.dataset.openDoc)); return; }
+  if (target.dataset.askDoc) { store.mobilePane = 'chat'; renderAll(); sendChatMessage(`请结合我的知识库《${target.dataset.askDoc}》，提炼关键要点和可执行建议。`, hooks); return; }
+  if (target.dataset.genCards) {
+    const goals = store.study?.goals || [];
+    if (!goals.length) { toast('请先在「学习」面板建一个学习目标'); return; }
+    target.disabled = true;
+    try {
+      const res = await api('/study/cards/generate', { method: 'POST', body: { goal_id: goals[0].id, doc_id: Number(target.dataset.genCards), count: 3 } });
+      toast(`已生成 ${res.cards.length} 张学习陪练卡`);
+      await refreshWorkspace(); renderAll();
+    } catch (err) { toast(err.message); target.disabled = false; }
     return;
   }
+  if (target.dataset.editDoc) { const { doc } = await api(`/knowledge/docs/${target.dataset.editDoc}`); openNewNoteModal(doc, async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.delDoc) { if (!confirm('确认删除这篇知识资料？')) return; await api(`/knowledge/docs/${target.dataset.delDoc}`, { method: 'DELETE' }); await refreshWorkspace(); toast('资料已删除'); renderWorkspaceOnly(); return; }
+  if (target.id === 'clearKbSearch') { store.searchHits = null; renderWorkspaceOnly(); return; }
+  if (target.id === 'openNewNote') { openNewNoteModal(null, async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.id === 'openIngestUrl') { openIngestUrlModal(async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
 
-  if (target.id === 'openChangePw') {
-    openChangePasswordModal();
+  // 学习陪练事件
+  if (target.id === 'openNewGoal') { openNewGoalModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openNewCard') { openNewCardModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.dataset.quizCard) {
+    const cid = Number(target.dataset.quizCard);
+    const card = (store.study?.cards || []).find((c) => c.id === cid) || (store.study?.due_cards || []).find((c) => c.id === cid);
+    if (card) openQuizCardModal(card, async () => { await refreshWorkspace(); renderAll(); });
     return;
   }
+  if (target.dataset.archiveGoal) { if (!confirm('确认结束此学习目标？')) return; await api(`/study/goals/${target.dataset.archiveGoal}/archive`, { method: 'POST' }); await refreshWorkspace(); renderAll(); return; }
+  if (target.dataset.delCard) { await api(`/study/cards/${target.dataset.delCard}`, { method: 'DELETE' }); await refreshWorkspace(); renderAll(); return; }
 
-  if (target.id === 'logoutOthers') {
-    await api('/auth/logout-all', { method: 'POST' });
-    toast('已退出其他所有设备');
+  // 投资复盘事件
+  if (target.id === 'openNewThesis') { openNewThesisModal(async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.reviewThesis) { openInvestReviewModal(Number(target.dataset.reviewThesis), async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.viewThesis) {
+    const { thesis: t } = await api(`/invest/theses/${target.dataset.viewThesis}`);
+    openModal(
+      `${t.name} ${t.symbol ? `(${t.symbol})` : ''}`,
+      `<div class="stack">
+        <div class="card"><strong>核心逻辑</strong><p class="sub" style="margin-top:4px;white-space:pre-wrap">${esc(t.thesis)}</p></div>
+        ${t.key_assumptions ? `<div class="card"><strong>关键假设</strong><p class="sub" style="margin-top:4px">${esc(t.key_assumptions)}</p></div>` : ''}
+        ${t.invalidation_conditions ? `<div class="card"><strong>失效条件</strong><p class="sub" style="margin-top:4px">${esc(t.invalidation_conditions)}</p></div>` : ''}
+        ${t.devil_advocate ? `<div class="insight-pill"><strong>AI 魔鬼代言人质询：</strong><div style="margin-top:4px">${renderMarkdown(t.devil_advocate)}</div></div>` : ''}
+        ${t.reviews?.length ? `<strong style="font-size:13px">历史复盘（${t.reviews.length}）</strong>` + t.reviews.map((r) => `<div class="card"><div class="sub">${esc(r.review_date)}${r.triggered_invalidation ? ' · ⚠️ 触发失效条件' : ''}</div><p style="margin-top:4px">${esc(r.reality_check)}</p>${r.lesson_learned ? `<div class="sub" style="margin-top:4px">原则沉淀：${esc(r.lesson_learned)}</div>` : ''}</div>`).join('') : ''}
+      </div>`
+    );
     return;
   }
+  if (target.dataset.delThesis) { if (!confirm('确认删除该投资标的档案？')) return; await api(`/invest/theses/${target.dataset.delThesis}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
 
-  if (target.id === 'logoutBtn') {
-    await api('/auth/logout', { method: 'POST' });
-    store.user = null;
-    store.sessions = [];
-    store.messages = [];
-    store.activeSessionId = null;
-    renderAuth();
+  // 健康与儿童档案事件
+  if (target.id === 'openNewProfile') { openNewProfileModal(async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.selProfile) { store.activeProfileId = Number(target.dataset.selProfile); renderWorkspaceOnly(); return; }
+  if (target.dataset.newEvent) { openNewEventModal(Number(target.dataset.newEvent), async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.delEvent) { await api(`/health/events/${target.dataset.delEvent}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.id === 'openHealthForm') { openHealthModal(async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.hdays) { store.healthDays = Number(target.dataset.hdays); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.dataset.delHealth) { await api(`/health/logs/${target.dataset.delHealth}`, { method: 'DELETE' }); await refreshWorkspace(); toast('记录已删除'); renderWorkspaceOnly(); return; }
+
+  // 记忆事件
+  if (target.id === 'openNewMemory') { openNewMemoryModal(async () => { await refreshWorkspace(); renderWorkspaceOnly(); }); return; }
+  if (target.dataset.pinMem) { await api(`/memory/${target.dataset.pinMem}`, { method: 'PUT', body: { pinned: target.dataset.pinned !== '1' } }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.dataset.delMem) { await api(`/memory/${target.dataset.delMem}`, { method: 'DELETE' }); await refreshWorkspace(); toast('记忆已删除'); renderWorkspaceOnly(); return; }
+
+  // 对话动作卡
+  if (target.dataset.undoAct) { try { const r = await api(`/chat/actions/${target.dataset.undoAct}/undo`, { method: 'POST' }); toast(r.summary || '已撤销'); await loadSessionMessages(store.activeSessionId); await refreshWorkspace(); renderAll(); } catch (err) { toast(err.message); } return; }
+  if (target.dataset.confirmAct) { try { const r = await api(`/chat/actions/${target.dataset.confirmAct}/confirm`, { method: 'POST' }); toast(r.summary || '已确认执行'); await loadSessionMessages(store.activeSessionId); await refreshWorkspace(); renderAll(); } catch (err) { toast(err.message); } return; }
+  if (target.dataset.cancelAct) { await api(`/chat/actions/${target.dataset.cancelAct}/cancel`, { method: 'POST' }); toast('已取消'); await loadSessionMessages(store.activeSessionId); renderAll(); return; }
+
+  // 设置与飞书测试
+  if (target.id === 'testFeishuBtn') {
+    target.disabled = true;
+    try { await api('/channels/feishu/test', { method: 'POST' }); toast('测试卡片已发送，请查看飞书！'); } catch (err) { toast(err.message); } finally { target.disabled = false; }
+    return;
   }
+  if (target.dataset.testTier) {
+    target.disabled = true;
+    try { const res = await api(`/settings/models/${target.dataset.testTier}/test`, { method: 'POST' }); toast(`连接成功：${res.model}`); } catch (err) { toast(err.message); } finally { target.disabled = false; }
+    return;
+  }
+  if (target.dataset.clearTier) { if (!confirm(`确认清除 ${target.dataset.clearTier} 模型配置？`)) return; await api(`/settings/models/${target.dataset.clearTier}`, { method: 'DELETE' }); await refreshWorkspace(); toast('已清除'); renderAll(); return; }
+  if (target.id === 'openChangePw') { openChangePasswordModal(); return; }
+  if (target.id === 'logoutOthers') { await api('/auth/logout-all', { method: 'POST' }); toast('已退出其他所有设备'); return; }
+  if (target.id === 'logoutBtn') { await api('/auth/logout', { method: 'POST' }); store.user = null; store.sessions = []; store.messages = []; store.activeSessionId = null; if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } renderAuth(); }
 });
 
 boot();

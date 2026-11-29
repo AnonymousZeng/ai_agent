@@ -8,12 +8,41 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from app import search
 from app.auth import check_rate_limit, get_current_user
 from app.config import MODEL_TIERS, PROVIDER_PRESETS, protect_secret
 from app.db import get_db
 from app.llm import LLMError, llm_router
 
 router = APIRouter(prefix="/api/settings", tags=["settings"])
+
+
+class SearchSettingsPayload(BaseModel):
+    provider: str = Field(default="free")
+    api_key: str = Field(default="", max_length=2048)
+    base_url: str = Field(default="", max_length=256)
+    enabled: bool = True
+
+
+@router.get("/search")
+async def get_search_settings(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    cfg = await search.get_search_config()
+    cfg.pop("api_key", None)
+    return {"search": cfg, "providers": search.SEARCH_PROVIDERS}
+
+
+@router.put("/search")
+async def save_search_settings(
+    payload: SearchSettingsPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    if user["role"] != "owner":
+        raise HTTPException(status_code=403, detail="仅管理员可配置搜索引擎")
+    try:
+        cfg = await search.save_search_config(payload.provider, payload.api_key, payload.base_url, payload.enabled)
+        return {"search": cfg, "providers": search.SEARCH_PROVIDERS}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 class ModelProfilePayload(BaseModel):

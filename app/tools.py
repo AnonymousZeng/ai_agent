@@ -1,4 +1,4 @@
-"""原生 Tool Calling 工具注册表、L0/L1/L2 风险分级执行与撤销/确认引擎。"""
+"""原生 Tool Calling 工具注册表（V2 全场景 + 主动后台任务 + 联网搜索 + 飞书触达）与 L0/L1/L2 风险分级执行。"""
 from __future__ import annotations
 
 import json
@@ -7,9 +7,10 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from app import memory
+from app import autonomous, memory, search
+from app.channels import feishu
 from app.db import get_db
-from app.domains import health, knowledge
+from app.domains import health, invest, knowledge, profiles, study
 
 
 @dataclass
@@ -31,6 +32,7 @@ class ToolSpec:
         }
 
 
+# --- 知识与联网工具 ---
 async def _tool_search_knowledge(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     query = str(args.get("query") or "").strip()
     limit = max(1, min(8, int(args.get("limit") or 5)))
@@ -74,11 +76,17 @@ async def _tool_search_knowledge(uid: int, args: dict[str, Any], ctx: dict[str, 
     }
 
 
+async def _tool_web_search(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    query = str(args.get("query") or "").strip()
+    count = max(1, min(8, int(args.get("count") or 5)))
+    hits = await search.web_search(query, count=count)
+    return {"summary": f"联网搜索「{query[:24]}」返回 {len(hits)} 条结果", "data": {"results": hits}}
+
+
 async def _tool_get_document(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    doc_id = int(args["doc_id"])
-    doc = await knowledge.get_document(uid, doc_id)
+    doc = await knowledge.get_document(uid, int(args["doc_id"]))
     if not doc:
-        return {"summary": f"未找到文档 #{doc_id}", "data": {"error": "文档不存在"}}
+        return {"summary": "未找到该文档", "data": {"error": "文档不存在"}}
     return {
         "summary": f"已读取《{doc['title']}》",
         "data": {
@@ -109,10 +117,9 @@ async def _tool_save_note(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -
 
 
 async def _tool_ingest_url(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    url = str(args.get("url") or "").strip()
     doc = await knowledge.ingest_url(
         uid=uid,
-        url=url,
+        url=str(args.get("url") or "").strip(),
         tags=str(args.get("tags") or ""),
         title_override=str(args.get("title") or ""),
         llm_router=ctx["llm_router"],
@@ -120,25 +127,90 @@ async def _tool_ingest_url(uid: int, args: dict[str, Any], ctx: dict[str, Any]) 
     return {
         "summary": f"已抓取并沉淀网页《{doc['title']}》（{doc['chunk_count']} 段索引）",
         "undo_payload": {"kind": "delete_document", "doc_id": doc["id"]},
-        "data": {
-            "id": doc["id"],
-            "title": doc["title"],
-            "source_url": doc["source_url"],
-            "summary": doc["summary"],
-            "tags": doc["tags"],
-            "chunk_count": doc["chunk_count"],
-        },
+        "data": {"id": doc["id"], "title": doc["title"], "source_url": doc["source_url"], "summary": doc["summary"]},
     }
 
 
 async def _tool_delete_doc(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    doc_id = int(args["doc_id"])
-    deleted = await knowledge.delete_document(uid, doc_id)
+    deleted = await knowledge.delete_document(uid, int(args["doc_id"]))
     if not deleted:
-        return {"summary": f"文档 #{doc_id} 不存在", "data": {"deleted": False}}
-    return {"summary": f"已删除知识资料《{deleted['title']}》", "data": {"deleted": True, "id": doc_id}}
+        return {"summary": "文档不存在", "data": {"deleted": False}}
+    return {"summary": f"已删除知识资料《{deleted['title']}》", "data": {"deleted": True, "id": deleted["id"]}}
 
 
+# --- 主动智能引擎工具（后台深度调研 / 定时任务 / 信息雷达 / 飞书推送）---
+async def _tool_start_deep_research(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    title = str(args.get("title") or args.get("goal") or "深度调研").strip()[:80]
+    goal = str(args.get("goal") or title).strip()
+    notify = bool(args.get("notify_feishu", True))
+    task = await autonomous.start_background_task(
+        uid=uid,
+        task_type="deep_research",
+        title=title,
+        goal=goal,
+        llm_router=ctx["llm_router"],
+        notify_feishu=notify,
+    )
+    return {
+        "summary": f"已启动后台深度调研任务《{title}》，完成后自动入库并推送飞书",
+        "data": {"task_id": task["id"], "status": task["status"], "title": task["title"]},
+    }
+
+
+async def _tool_run_briefing(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    focus = str(args.get("focus") or "").strip()
+    task = await autonomous.start_background_task(
+        uid=uid,
+        task_type="briefing",
+        title="主动晨报与巡检",
+        goal=focus or "生成今日主动晨报",
+        llm_router=ctx["llm_router"],
+        notify_feishu=bool(args.get("notify_feishu", True)),
+    )
+    return {"summary": "已在后台启动主动晨报巡检，完成后自动推送至消息中心与飞书", "data": {"task_id": task["id"]}}
+
+
+async def _tool_create_scheduled_job(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    job = await autonomous.create_scheduled_job(
+        uid=uid,
+        name=str(args.get("name") or "定时主动任务"),
+        job_type=str(args.get("job_type") or "briefing"),
+        cron_expr=str(args.get("cron_expr") or "30 7 * * *"),
+        prompt=str(args.get("prompt") or ""),
+        notify_feishu=bool(args.get("notify_feishu", True)),
+    )
+    return {
+        "summary": f"已创建定时任务「{job['name']}」（Cron: {job['cron_expr']}）",
+        "undo_payload": {"kind": "delete_scheduled_job", "job_id": job["id"]},
+        "data": job,
+    }
+
+
+async def _tool_add_watch_source(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    src = await autonomous.add_watch_source(
+        uid=uid,
+        kind=str(args.get("kind") or "keyword"),
+        name=str(args.get("name") or ""),
+        target=str(args.get("target") or ""),
+        topic=str(args.get("topic") or "general"),
+    )
+    return {
+        "summary": f"已订阅信息雷达「{src['name']}」",
+        "undo_payload": {"kind": "delete_watch_source", "source_id": src["id"]},
+        "data": src,
+    }
+
+
+async def _tool_send_feishu(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    title = str(args.get("title") or "合家 AI 提醒").strip()
+    body = str(args.get("content") or "").strip()
+    res = await feishu.send_feishu_card(uid, title, body, color=str(args.get("color") or "green"))
+    if not res.get("sent"):
+        return {"summary": "未推送飞书（尚未启用飞书 Webhook）", "data": res}
+    return {"summary": f"已向飞书推送卡片《{title}》", "data": res}
+
+
+# --- 健康与小朋友健康档案工具 ---
 async def _tool_log_health(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     entry = await health.log_health(
         uid=uid,
@@ -165,14 +237,140 @@ async def _tool_log_health(uid: int, args: dict[str, Any], ctx: dict[str, Any]) 
 
 
 async def _tool_health_trends(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    days = int(args.get("days") or 14)
-    report = await health.health_analytics(uid=uid, days=days)
+    report = await health.health_analytics(uid=uid, days=int(args.get("days") or 14))
+    return {"summary": f"已分析近 {report['days']} 天健康趋势（记录 {report['recorded_days']} 天）", "data": report}
+
+
+async def _tool_upsert_health_profile(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    prof = await profiles.upsert_profile(
+        uid=uid,
+        name=str(args.get("name") or ""),
+        relation=str(args.get("relation") or "child"),
+        birth_date=str(args.get("birth_date") or ""),
+        blood_type=str(args.get("blood_type") or ""),
+        allergies=str(args.get("allergies") or ""),
+        notes=str(args.get("notes") or ""),
+    )
+    return {"summary": f"已保存健康档案「{prof['name']}」", "data": prof}
+
+
+async def _tool_log_health_event(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    profile_id = args.get("profile_id")
+    profile_name = str(args.get("profile_name") or "").strip()
+    if profile_id is None and profile_name:
+        all_profs = await profiles.list_profiles(uid)
+        matched = next((p for p in all_profs if profile_name in p["name"]), None)
+        if matched:
+            profile_id = matched["id"]
+        else:
+            created_p = await profiles.upsert_profile(uid, name=profile_name, relation="child")
+            profile_id = created_p["id"]
+    ev = await profiles.log_health_event(
+        uid=uid,
+        profile_id=int(profile_id) if profile_id is not None else None,
+        kind=str(args.get("kind") or "checkup"),
+        title=str(args.get("title") or ""),
+        event_date=args.get("event_date"),
+        next_due_date=str(args.get("next_due_date") or ""),
+        metrics=args.get("metrics") if isinstance(args.get("metrics"), dict) else {},
+        details=str(args.get("details") or ""),
+    )
     return {
-        "summary": f"已分析近 {report['days']} 天健康趋势（记录 {report['recorded_days']} 天）",
-        "data": report,
+        "summary": f"已记录 {ev['profile_name']} 的健康事件《{ev['title']}》",
+        "undo_payload": {"kind": "delete_health_event", "event_id": ev["id"]},
+        "data": ev,
     }
 
 
+async def _tool_list_health_events(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    profs = await profiles.list_profiles(uid)
+    events = await profiles.list_health_events(uid, limit=25)
+    upcoming = await profiles.upcoming_health_events(uid, within_days=30)
+    return {
+        "summary": f"读取了 {len(profs)} 份健康档案与 {len(events)} 条历史健康事件",
+        "data": {"profiles": profs, "events": events, "upcoming": upcoming},
+    }
+
+
+# --- 学习陪练工具 ---
+async def _tool_create_study_goal(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    goal = await study.create_goal(
+        uid=uid,
+        title=str(args.get("title") or ""),
+        description=str(args.get("description") or ""),
+        tags=str(args.get("tags") or ""),
+    )
+    return {"summary": f"已建立学习目标「{goal['title']}」", "data": goal}
+
+
+async def _tool_generate_study_cards(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    cards = await study.generate_cards_from_doc(
+        uid=uid,
+        goal_id=int(args["goal_id"]),
+        doc_id=int(args["doc_id"]),
+        llm_router=ctx["llm_router"],
+        count=int(args.get("count") or 3),
+    )
+    return {"summary": f"已从知识库资料自动生成 {len(cards)} 张学习陪练卡", "data": {"cards": cards}}
+
+
+async def _tool_get_due_study(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    goals = await study.list_goals(uid)
+    due = await study.get_due_cards(uid, limit=8)
+    return {"summary": f"当前有 {len(due)} 张到期复习学习卡", "data": {"goals": goals, "due_cards": due}}
+
+
+async def _tool_submit_study_answer(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    res = await study.submit_card_answer(
+        uid=uid,
+        card_id=int(args["card_id"]),
+        user_answer=str(args.get("user_answer") or ""),
+        llm_router=ctx["llm_router"],
+    )
+    return {"summary": f"学习卡判分完成：{res['score']} 分，下次复习 {res['next_interval_days']} 天后", "data": res}
+
+
+# --- 投资研究与复盘工具 ---
+async def _tool_create_invest_thesis(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    t = await invest.create_thesis(
+        uid=uid,
+        name=str(args.get("name") or ""),
+        symbol=str(args.get("symbol") or ""),
+        status=str(args.get("status") or "watching"),
+        thesis=str(args.get("thesis") or ""),
+        key_assumptions=str(args.get("key_assumptions") or ""),
+        invalidation_conditions=str(args.get("invalidation_conditions") or ""),
+        target_review_date=str(args.get("target_review_date") or ""),
+        llm_router=ctx["llm_router"],
+    )
+    return {
+        "summary": f"已建立投资档案「{t['name']}」并完成魔鬼代言人风险质询",
+        "undo_payload": {"kind": "delete_invest_thesis", "thesis_id": t["id"]},
+        "data": t,
+    }
+
+
+async def _tool_list_invest_theses(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    items = await invest.list_theses(uid, status=args.get("status"))
+    upcoming = await invest.upcoming_invest_reviews(uid, within_days=14)
+    return {"summary": f"读取了 {len(items)} 条投资研究档案", "data": {"theses": items, "upcoming_reviews": upcoming}}
+
+
+async def _tool_add_invest_review(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    res = await invest.add_review(
+        uid=uid,
+        thesis_id=int(args["thesis_id"]),
+        reality_check=str(args.get("reality_check") or ""),
+        triggered_invalidation=bool(args.get("triggered_invalidation", False)),
+        conclusion=str(args.get("conclusion") or ""),
+        lesson_learned=str(args.get("lesson_learned") or ""),
+        next_review_date=str(args.get("next_review_date") or ""),
+        new_status=args.get("new_status"),
+    )
+    return {"summary": "已保存投资复盘记录" + ("（经验已沉淀至个人原则库）" if res["saved_principle"] else ""), "data": res}
+
+
+# --- 长期记忆工具 ---
 async def _tool_save_memory(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     item = await memory.add_memory(
         uid=uid,
@@ -194,11 +392,10 @@ async def _tool_list_memories(uid: int, args: dict[str, Any], ctx: dict[str, Any
 
 
 async def _tool_delete_memory(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
-    mid = int(args["memory_id"])
-    deleted = await memory.delete_memory(uid, mid)
+    deleted = await memory.delete_memory(uid, int(args["memory_id"]))
     if not deleted:
-        return {"summary": f"记忆 #{mid} 不存在", "data": {"deleted": False}}
-    return {"summary": f"已删除长期记忆：{deleted['content'][:40]}", "data": {"deleted": True, "id": mid}}
+        return {"summary": "记忆不存在", "data": {"deleted": False}}
+    return {"summary": f"已删除长期记忆：{deleted['content'][:40]}", "data": {"deleted": True}}
 
 
 TOOL_REGISTRY: dict[str, ToolSpec] = {
@@ -206,12 +403,12 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
     for spec in [
         ToolSpec(
             name="search_knowledge",
-            description="在用户的个人知识库中进行全文 + 语义混合检索，返回带引用编号 [1],[2]... 的相关片段。凡是涉及用户收藏过的文章、笔记、读书摘录或历史观点，应主动调用。",
+            description="在个人知识库中进行全文 + 语义混合检索，返回带 [1],[2] 引用编号的片段。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "检索问题或关键词"},
-                    "limit": {"type": "integer", "description": "返回片段数，默认 5，最大 8"},
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
                     "source_type": {"type": "string", "enum": ["note", "url", "markdown", "digest"]},
                 },
                 "required": ["query"],
@@ -220,26 +417,29 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             handler=_tool_search_knowledge,
         ),
         ToolSpec(
-            name="get_document_detail",
-            description="根据文档 ID 读取个人知识库中某篇资料的完整正文与摘要。",
+            name="web_search",
+            description="实时联网搜索最新资讯、权威医学/育儿指南、财报数据或技术文档。",
             parameters={
                 "type": "object",
-                "properties": {"doc_id": {"type": "integer"}},
-                "required": ["doc_id"],
+                "properties": {"query": {"type": "string"}, "count": {"type": "integer"}},
+                "required": ["query"],
             },
+            risk_level="L0",
+            handler=_tool_web_search,
+        ),
+        ToolSpec(
+            name="get_document_detail",
+            description="读取个人知识库中指定文档 ID 的完整正文。",
+            parameters={"type": "object", "properties": {"doc_id": {"type": "integer"}}, "required": ["doc_id"]},
             risk_level="L0",
             handler=_tool_get_document,
         ),
         ToolSpec(
             name="save_knowledge_note",
-            description="把用户的想法、读书摘录、整理后的结论或长文本保存到个人知识库并建立混合检索索引。",
+            description="保存笔记、读书摘录或总结到个人知识库。",
             parameters={
                 "type": "object",
-                "properties": {
-                    "title": {"type": "string", "description": "清晰简明的资料标题"},
-                    "content": {"type": "string", "description": "完整正文内容"},
-                    "tags": {"type": "string", "description": "空格分隔的关键词标签（可选）"},
-                },
+                "properties": {"title": {"type": "string"}, "content": {"type": "string"}, "tags": {"type": "string"}},
                 "required": ["title", "content"],
             },
             risk_level="L1",
@@ -247,14 +447,10 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             name="ingest_web_article",
-            description="抓取公开 HTTP/HTTPS 网页正文，自动生成摘要与标签并存入个人知识库。",
+            description="抓取公开网页正文并自动摘要建索引存入知识库。",
             parameters={
                 "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "要抓取的公开网页链接"},
-                    "tags": {"type": "string", "description": "可选标签"},
-                    "title": {"type": "string", "description": "可选自定义标题"},
-                },
+                "properties": {"url": {"type": "string"}, "tags": {"type": "string"}, "title": {"type": "string"}},
                 "required": ["url"],
             },
             risk_level="L1",
@@ -262,34 +458,93 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             name="delete_knowledge_doc",
-            description="永久删除个人知识库中的指定文档。高风险操作，需用户确认后执行。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "doc_id": {"type": "integer"},
-                    "reason": {"type": "string", "description": "删除原因说明"},
-                },
-                "required": ["doc_id"],
-            },
+            description="永久删除知识库文档（L2 高风险，需用户确认）。",
+            parameters={"type": "object", "properties": {"doc_id": {"type": "integer"}, "reason": {"type": "string"}}, "required": ["doc_id"]},
             risk_level="L2",
             handler=_tool_delete_doc,
         ),
         ToolSpec(
-            name="log_health_entry",
-            description="记录用户的健康状态、睡眠时长、精力评分(1-5)、情绪、完成的习惯打卡及备注。当用户在对话中提到睡了多久、精力如何、运动/习惯打卡时主动调用。",
+            name="start_deep_research",
+            description="在后台启动自主深度调研长任务：自动拆解子问题、多路联网搜集一手网页、结合用户个人/家庭档案写出带引用的可执行报告，完成后自动存入知识库并推送飞书。",
             parameters={
                 "type": "object",
                 "properties": {
-                    "day": {"type": "string", "description": "日期 YYYY-MM-DD，不填默认为今天"},
-                    "sleep_hours": {"type": "number", "description": "睡眠小时数，0-24"},
-                    "energy": {"type": "integer", "description": "精力评分，1-5 整数"},
-                    "mood": {"type": "string", "description": "简短情绪关键词"},
-                    "habits": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "当日完成的习惯，例如 ['跑步', '阅读', '早睡']",
-                    },
-                    "note": {"type": "string", "description": "补充感受或身体观察"},
+                    "title": {"type": "string", "description": "简短任务标题"},
+                    "goal": {"type": "string", "description": "完整调研目标与具体要求"},
+                    "notify_feishu": {"type": "boolean"},
+                },
+                "required": ["title", "goal"],
+            },
+            risk_level="L0",
+            handler=_tool_start_deep_research,
+        ),
+        ToolSpec(
+            name="run_proactive_briefing",
+            description="立即在后台生成一份今日主动晨报（综合信息雷达、个人健康、小朋友复查提醒、学习到期抽考、投资复盘），完成后自动推送飞书。",
+            parameters={"type": "object", "properties": {"focus": {"type": "string"}, "notify_feishu": {"type": "boolean"}}},
+            risk_level="L0",
+            handler=_tool_run_briefing,
+        ),
+        ToolSpec(
+            name="create_scheduled_job",
+            description="为用户创建一个长期自动运行的定时主动任务（例如每天早上 7:30 出晨报推飞书，或每周五定时调研某主题）。cron_expr 为标准 5 段表达式：分 时 日 月 周。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "job_type": {"type": "string", "enum": ["briefing", "deep_research", "custom_goal"]},
+                    "cron_expr": {"type": "string", "description": "例如 '30 7 * * *' 表示每天 07:30"},
+                    "prompt": {"type": "string"},
+                    "notify_feishu": {"type": "boolean"},
+                },
+                "required": ["name", "job_type", "cron_expr"],
+            },
+            risk_level="L1",
+            handler=_tool_create_scheduled_job,
+        ),
+        ToolSpec(
+            name="add_watch_source",
+            description="向信息雷达添加一条持续关注的关键词或 RSS 订阅源，供每日晨报自动巡检筛选。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["keyword", "rss"]},
+                    "name": {"type": "string"},
+                    "target": {"type": "string", "description": "关键词或 RSS 地址"},
+                    "topic": {"type": "string"},
+                },
+                "required": ["kind", "name", "target"],
+            },
+            risk_level="L1",
+            handler=_tool_add_watch_source,
+        ),
+        ToolSpec(
+            name="send_feishu_notice",
+            description="主动发送一条交互式 Markdown 卡片消息到用户已配置的飞书机器人。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "content": {"type": "string"},
+                    "color": {"type": "string", "enum": ["green", "blue", "orange", "red"]},
+                },
+                "required": ["title", "content"],
+            },
+            risk_level="L0",
+            handler=_tool_send_feishu,
+        ),
+        ToolSpec(
+            name="log_health_entry",
+            description="记录成人每日睡眠时长、精力(1-5)、情绪、习惯打卡与感受。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "day": {"type": "string"},
+                    "sleep_hours": {"type": "number"},
+                    "energy": {"type": "integer"},
+                    "mood": {"type": "string"},
+                    "habits": {"type": "array", "items": {"type": "string"}},
+                    "note": {"type": "string"},
                 },
             },
             risk_level="L1",
@@ -297,25 +552,150 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             name="get_health_trends",
-            description="分析用户近 7/14/30 天的睡眠均值、精力走势、习惯完成情况与规律洞察。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "days": {"type": "integer", "description": "统计天数，默认 14，范围 7-90"},
-                },
-            },
+            description="查询近 7/14/30 天成人睡眠、精力走势、习惯完成频次与规律洞察。",
+            parameters={"type": "object", "properties": {"days": {"type": "integer"}}},
             risk_level="L0",
             handler=_tool_health_trends,
         ),
         ToolSpec(
+            name="upsert_health_profile",
+            description="创建或更新本人/小朋友/家人的基础健康档案（姓名、关系、出生日期、血型、过敏史、备注）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "relation": {"type": "string", "enum": ["self", "child", "partner", "parent", "other"]},
+                    "birth_date": {"type": "string", "description": "YYYY-MM-DD"},
+                    "blood_type": {"type": "string"},
+                    "allergies": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+                "required": ["name"],
+            },
+            risk_level="L1",
+            handler=_tool_upsert_health_profile,
+        ),
+        ToolSpec(
+            name="log_health_event",
+            description="记录小朋友或本人的体检、疫苗接种、发烧生病、用药或身高体重生长事件，并可设置下次复查/接种日期（next_due_date）自动纳入主动提醒。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "profile_id": {"type": "integer"},
+                    "profile_name": {"type": "string", "description": "成员名称，例如小朋友小名"},
+                    "kind": {"type": "string", "enum": ["checkup", "vaccine", "illness", "medication", "growth"]},
+                    "title": {"type": "string"},
+                    "event_date": {"type": "string", "description": "YYYY-MM-DD"},
+                    "next_due_date": {"type": "string", "description": "下次复查或接种日期 YYYY-MM-DD（可选）"},
+                    "metrics": {"type": "object", "description": "关键数值，如 {'体温':'38.6℃','身高cm':108}"},
+                    "details": {"type": "string"},
+                },
+                "required": ["kind", "title"],
+            },
+            risk_level="L1",
+            handler=_tool_log_health_event,
+        ),
+        ToolSpec(
+            name="list_health_profiles_and_events",
+            description="查看家庭成员（含小朋友）健康档案、历史生病/用药/体检/疫苗事件以及未来 30 天临期复查安排。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_list_health_events,
+        ),
+        ToolSpec(
+            name="create_study_goal",
+            description="建立一个新的个人学习目标。",
+            parameters={
+                "type": "object",
+                "properties": {"title": {"type": "string"}, "description": {"type": "string"}, "tags": {"type": "string"}},
+                "required": ["title"],
+            },
+            risk_level="L1",
+            handler=_tool_create_study_goal,
+        ),
+        ToolSpec(
+            name="generate_study_cards_from_doc",
+            description="从知识库中指定文档自动提炼高质量主动回忆学习卡并加入间隔复习队列。",
+            parameters={
+                "type": "object",
+                "properties": {"goal_id": {"type": "integer"}, "doc_id": {"type": "integer"}, "count": {"type": "integer"}},
+                "required": ["goal_id", "doc_id"],
+            },
+            risk_level="L1",
+            handler=_tool_generate_study_cards,
+        ),
+        ToolSpec(
+            name="get_due_study_cards",
+            description="查看学习目标与当前到期需要复习/抽考的学习卡。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_get_due_study,
+        ),
+        ToolSpec(
+            name="submit_study_answer",
+            description="对某张学习卡提交用户的回答，进行 AI 语义判分、苏格拉底追问并自动安排下次复习间隔。",
+            parameters={
+                "type": "object",
+                "properties": {"card_id": {"type": "integer"}, "user_answer": {"type": "string"}},
+                "required": ["card_id", "user_answer"],
+            },
+            risk_level="L0",
+            handler=_tool_submit_study_answer,
+        ),
+        ToolSpec(
+            name="create_invest_thesis",
+            description="创建一条投资标的/赛道研究档案，留存核心逻辑、关键假设、失效条件和预定复盘日，并自动生成魔鬼代言人风险质询。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "symbol": {"type": "string"},
+                    "status": {"type": "string", "enum": ["watching", "holding", "closed"]},
+                    "thesis": {"type": "string"},
+                    "key_assumptions": {"type": "string"},
+                    "invalidation_conditions": {"type": "string"},
+                    "target_review_date": {"type": "string", "description": "YYYY-MM-DD"},
+                },
+                "required": ["name", "thesis"],
+            },
+            risk_level="L1",
+            handler=_tool_create_invest_thesis,
+        ),
+        ToolSpec(
+            name="list_invest_theses",
+            description="查看投资研究档案列表及临期复盘标的。",
+            parameters={"type": "object", "properties": {"status": {"type": "string", "enum": ["watching", "holding", "closed"]}}},
+            risk_level="L0",
+            handler=_tool_list_invest_theses,
+        ),
+        ToolSpec(
+            name="add_invest_review",
+            description="对已有投资标的追加一次复盘对照，并把提炼的教训/原则自动沉淀到个人长期记忆。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "thesis_id": {"type": "integer"},
+                    "reality_check": {"type": "string"},
+                    "triggered_invalidation": {"type": "boolean"},
+                    "conclusion": {"type": "string"},
+                    "lesson_learned": {"type": "string"},
+                    "next_review_date": {"type": "string"},
+                    "new_status": {"type": "string", "enum": ["watching", "holding", "closed"]},
+                },
+                "required": ["thesis_id", "reality_check"],
+            },
+            risk_level="L1",
+            handler=_tool_add_invest_review,
+        ),
+        ToolSpec(
             name="save_personal_memory",
-            description="当用户明确要求记住某个偏好、背景事实、阶段目标或个人原则时，将其写入长期记忆。",
+            description="将用户的长期偏好、背景事实、目标或个人原则写入长期记忆。",
             parameters={
                 "type": "object",
                 "properties": {
                     "kind": {"type": "string", "enum": ["preference", "fact", "goal", "principle"]},
-                    "content": {"type": "string", "description": "清晰简明的一句话记忆"},
-                    "pinned": {"type": "boolean", "description": "是否置顶"},
+                    "content": {"type": "string"},
+                    "pinned": {"type": "boolean"},
                 },
                 "required": ["content"],
             },
@@ -325,23 +705,14 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ToolSpec(
             name="list_personal_memories",
             description="查看已保存的长期个人记忆条目。",
-            parameters={
-                "type": "object",
-                "properties": {
-                    "kind": {"type": "string", "enum": ["preference", "fact", "goal", "principle"]},
-                },
-            },
+            parameters={"type": "object", "properties": {"kind": {"type": "string", "enum": ["preference", "fact", "goal", "principle"]}}},
             risk_level="L0",
             handler=_tool_list_memories,
         ),
         ToolSpec(
             name="delete_personal_memory",
-            description="删除一条指定的长期个人记忆。高风险操作，需用户确认后执行。",
-            parameters={
-                "type": "object",
-                "properties": {"memory_id": {"type": "integer"}},
-                "required": ["memory_id"],
-            },
+            description="删除指定长期记忆（L2 高风险，需用户确认）。",
+            parameters={"type": "object", "properties": {"memory_id": {"type": "integer"}}, "required": ["memory_id"]},
             risk_level="L2",
             handler=_tool_delete_memory,
         ),
@@ -360,7 +731,6 @@ async def execute_tool_with_policy(
     arguments: dict[str, Any],
     ctx: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """按 L0/L1/L2 风险分级执行工具，返回 (工具结果给模型, 前端动作卡或 None)。"""
     spec = TOOL_REGISTRY.get(name)
     if not spec:
         return {"error": f"未知工具：{name}"}, None
@@ -389,7 +759,7 @@ async def execute_tool_with_policy(
         return {
             "pending_confirmation": True,
             "action_id": action_id,
-            "message": "该操作属于高风险变更，已生成确认卡片等待用户在界面点击确认，请向用户简要说明并提醒确认。",
+            "message": "该操作属于高风险变更，已生成确认卡片等待用户在界面点击确认。",
         }, action_card
 
     try:
@@ -431,10 +801,7 @@ async def execute_tool_with_policy(
 
 async def confirm_action(uid: int, action_id: str, llm_router: Any) -> dict[str, Any]:
     async with get_db() as db:
-        cur = await db.execute(
-            "SELECT * FROM pending_actions WHERE id = ? AND uid = ?",
-            (action_id, uid),
-        )
+        cur = await db.execute("SELECT * FROM pending_actions WHERE id = ? AND uid = ?", (action_id, uid))
         row = await cur.fetchone()
         if not row:
             raise ValueError("待确认操作不存在")
@@ -458,12 +825,8 @@ async def confirm_action(uid: int, action_id: str, llm_router: Any) -> dict[str,
 
 async def cancel_action(uid: int, action_id: str) -> dict[str, Any]:
     async with get_db() as db:
-        cur = await db.execute(
-            "SELECT * FROM pending_actions WHERE id = ? AND uid = ?",
-            (action_id, uid),
-        )
-        row = await cur.fetchone()
-        if not row:
+        cur = await db.execute("SELECT * FROM pending_actions WHERE id = ? AND uid = ?", (action_id, uid))
+        if not await cur.fetchone():
             raise ValueError("操作不存在")
         await db.execute(
             "UPDATE pending_actions SET status = 'cancelled' WHERE id = ? AND uid = ? AND status = 'pending'",
@@ -475,10 +838,7 @@ async def cancel_action(uid: int, action_id: str) -> dict[str, Any]:
 
 async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
     async with get_db() as db:
-        cur = await db.execute(
-            "SELECT * FROM pending_actions WHERE id = ? AND uid = ?",
-            (action_id, uid),
-        )
+        cur = await db.execute("SELECT * FROM pending_actions WHERE id = ? AND uid = ?", (action_id, uid))
         row = await cur.fetchone()
         if not row:
             raise ValueError("操作记录不存在")
@@ -491,15 +851,20 @@ async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
         await knowledge.delete_document(uid, int(undo["doc_id"]))
     elif kind == "delete_health_log":
         await health.delete_health_log(uid, int(undo["log_id"]))
+    elif kind == "delete_health_event":
+        await profiles.delete_health_event(uid, int(undo["event_id"]))
     elif kind == "delete_memory":
         await memory.delete_memory(uid, int(undo["memory_id"]))
+    elif kind == "delete_scheduled_job":
+        await autonomous.delete_scheduled_job(uid, int(undo["job_id"]))
+    elif kind == "delete_watch_source":
+        await autonomous.delete_watch_source(uid, int(undo["source_id"]))
+    elif kind == "delete_invest_thesis":
+        await invest.delete_thesis(uid, int(undo["thesis_id"]))
     else:
         raise ValueError("该操作不支持自动撤销")
 
     async with get_db() as db:
-        await db.execute(
-            "UPDATE pending_actions SET status = 'undone' WHERE id = ? AND uid = ?",
-            (action_id, uid),
-        )
+        await db.execute("UPDATE pending_actions SET status = 'undone' WHERE id = ? AND uid = ?", (action_id, uid))
         await db.commit()
     return {"id": action_id, "status": "undone", "summary": "已撤销：" + row["summary"]}

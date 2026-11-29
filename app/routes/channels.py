@@ -1,0 +1,142 @@
+"""外部通道路由：飞书推送配置、一键测试卡片及飞书双向事件回调。"""
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field
+
+from app.agent import run_agent_turn
+from app.auth import get_current_user
+from app.channels import feishu
+from app.db import get_db
+from app.llm import llm_router
+
+router = APIRouter(prefix="/api/channels", tags=["channels"])
+
+
+class FeishuConfigPayload(BaseModel):
+    enabled: bool = True
+    webhook_url: str = Field(default="", max_length=512)
+    webhook_secret: str = Field(default="", max_length=256)
+    app_id: str = Field(default="", max_length=128)
+    app_secret: str = Field(default="", max_length=256)
+    verification_token: str = Field(default="", max_length=256)
+
+
+@router.get("/feishu")
+async def get_feishu_route(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    return {"feishu": await feishu.get_feishu_config(user["id"], include_secrets=False)}
+
+
+@router.put("/feishu")
+async def save_feishu_route(
+    payload: FeishuConfigPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        cfg = await feishu.save_feishu_config(
+            uid=user["id"],
+            enabled=payload.enabled,
+            webhook_url=payload.webhook_url,
+            webhook_secret=payload.webhook_secret,
+            app_id=payload.app_id,
+            app_secret=payload.app_secret,
+            verification_token=payload.verification_token,
+        )
+        return {"feishu": cfg}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/feishu/test")
+async def test_feishu_route(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    try:
+        res = await feishu.send_feishu_card(
+            uid=user["id"],
+            title="合家 AI · 飞书通道测试成功",
+            markdown_body="你好！飞书主动推送通道已打通。\n\n后续每日晨报、后台深度调研报告、小朋友复查提醒和到期学习抽考，都会第一时间推送到这里。",
+            color="green",
+            force=True,
+        )
+        if not res.get("sent"):
+            raise HTTPException(status_code=400, detail=res.get("reason") or "未配置 Webhook 地址")
+        return {"ok": True}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/feishu/webhook")
+async def feishu_event_callback(request: Request) -> dict[str, Any]:
+    """飞书自建应用事件订阅回调入口（支持 URL 校验与双向消息触发 Agent）。"""
+    body = await request.json()
+    if body.get("type") == "url_verification" and body.get("challenge"):
+        return {"challenge": body["challenge"]}
+
+    header = body.get("header") or {}
+    event_type = header.get("event_type", "")
+    token = header.get("token") or body.get("token") or ""
+    if event_type != "im.message.receive_v1":
+        return {"ok": True}
+
+    async with get_db() as db:
+        cur = await db.execute("SELECT id, name FROM users WHERE role = 'owner' ORDER BY id ASC LIMIT 1")
+        owner = await cur.fetchone()
+    if not owner:
+        return {"ok": True}
+
+    uid, uname = owner["id"], owner["name"]
+    cfg = await feishu.get_feishu_config(uid, include_secrets=True)
+    if not cfg.get("verification_token") or token != cfg["verification_token"]:
+        raise HTTPException(status_code=403, detail="Feishu verification token mismatch")
+
+    msg = (body.get("event") or {}).get("message") or {}
+    message_id = msg.get("message_id", "")
+    if msg.get("message_type") != "text":
+        return {"ok": True}
+    try:
+        text = json.loads(msg.get("content") or "{}").get("text", "").strip()
+    except ValueError:
+        text = ""
+    if not text:
+        return {"ok": True}
+
+    async def _handle_feishu_turn():
+        now = int(time.time())
+        async with get_db() as db:
+            cur = await db.execute(
+                "SELECT id FROM chat_sessions WHERE uid = ? AND title = '飞书对话' ORDER BY id DESC LIMIT 1",
+                (uid,),
+            )
+            row = await cur.fetchone()
+            if row:
+                sid = row["id"]
+            else:
+                cur2 = await db.execute(
+                    "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, '飞书对话', '', ?, ?)",
+                    (uid, now, now),
+                )
+                sid = cur2.lastrowid
+                await db.commit()
+
+        final_reply = ""
+        async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong"):
+            if ev.get("type") == "done":
+                final_reply = ev.get("content") or ""
+        if final_reply:
+            replied = False
+            if message_id:
+                try:
+                    replied = await feishu.reply_feishu_message(uid, message_id, final_reply)
+                except Exception:
+                    replied = False
+            if not replied:
+                await feishu.send_feishu_card(uid, "合家 AI 回复", final_reply, color="green")
+
+    asyncio.create_task(_handle_feishu_turn())
+    return {"ok": True}

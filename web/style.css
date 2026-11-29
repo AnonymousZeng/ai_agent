@@ -375,15 +375,33 @@ h1, h2, h3, h4, p { margin: 0; }
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
+.ws-tabs-scroll {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.ws-tabs-scroll::-webkit-scrollbar { display: none; }
 .ws-tabs button {
-  flex: 1;
+  flex: none;
   border: 0;
   background: transparent;
-  padding: 8px 6px;
+  padding: 7px 9px;
   border-radius: 10px;
   font-size: 13px;
   font-weight: 600;
   color: var(--muted);
+  white-space: nowrap;
+}
+.progress-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--panel-soft);
+  overflow: hidden;
+  margin-top: 8px;
+}
+.progress-bar > div {
+  height: 100%;
+  background: var(--green);
+  transition: width 0.3s ease;
 }
 .ws-tabs button.on {
   background: #e6efe0;

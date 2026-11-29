@@ -1,35 +1,175 @@
-/** 右侧工作区：知识库（混合检索+URL入库）、健康趋势（SVG图表）、记忆中心、多模型设置 */
-import { api, closeModal, esc, openModal, toast } from './api.js';
+/** 右侧全场景工作区：主动引擎 / 知识库 / 学习陪练 / 投资复盘 / 多成员健康档案 / 记忆 / 设置（含飞书与搜索） */
+import { api, closeModal, esc, openModal, renderMarkdown, toast } from './api.js';
 import { store } from './state.js';
 
 const TIER_META = {
-  strong: ['深度思考（Strong）', '复杂规划、深度问答、投资与学习陪练'],
-  fast: ['快速处理（Fast）', '日常摘要、记忆提炼、轻量整理（留空自动回退 Strong）'],
-  vision: ['视觉多模态（Vision）', '后续用于截图、书摘与报告解析（可选）'],
-  embedding: ['向量语义检索（Embedding）', '开启后与 FTS5 组成混合语义检索（可选）'],
+  strong: ['深度思考（Strong）', '复杂规划、深度调研、投资与学习陪练（DeepSeek 推荐填 deepseek-chat）'],
+  fast: ['快速处理（Fast）', '晨报摘要、记忆提炼、自动出题（留空自动复用 Strong）'],
+  vision: ['视觉多模态（Vision）', '可选：接入支持识图的模型'],
+  embedding: ['向量检索（Embedding）', '可选：开启 FTS5 + 向量语义混合检索'],
 };
 
+const STATUS_MAP = { watching: '观察中', holding: '持有跟踪', closed: '已了结' };
+const EVENT_LABELS = { checkup: '体检/复查', vaccine: '疫苗接种', illness: '生病/发热', medication: '用药记录', growth: '身高体重' };
+const REL_LABELS = { self: '本人', child: '小朋友', partner: '伴侣', parent: '长辈', other: '家人' };
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  return new Date(ts * 1000).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+
 export function renderWorkspaceHTML() {
+  const unread = store.proactive?.unread_count || 0;
+  const dueStudy = store.study?.due_cards?.length || 0;
   const tabs = [
-    ['knowledge', '知识库'],
+    ['proactive', `主动${unread ? `(${unread})` : ''}`],
+    ['knowledge', '知识'],
+    ['study', `学习${dueStudy ? `(${dueStudy})` : ''}`],
+    ['invest', '投资'],
     ['health', '健康'],
     ['memory', '记忆'],
     ['settings', '设置'],
   ];
+
   let content = '';
-  if (store.wsTab === 'knowledge') content = renderKnowledgePane();
+  if (store.wsTab === 'proactive') content = renderProactivePane();
+  else if (store.wsTab === 'knowledge') content = renderKnowledgePane();
+  else if (store.wsTab === 'study') content = renderStudyPane();
+  else if (store.wsTab === 'invest') content = renderInvestPane();
   else if (store.wsTab === 'health') content = renderHealthPane();
   else if (store.wsTab === 'memory') content = renderMemoryPane();
   else content = renderSettingsPane();
 
   return `
-    <div class="ws-tabs">
+    <div class="ws-tabs ws-tabs-scroll">
       ${tabs.map(([k, label]) => `<button type="button" class="${store.wsTab === k ? 'on' : ''}" data-ws-tab="${k}">${label}</button>`).join('')}
     </div>
     <div class="ws-body">${content}</div>
   `;
 }
 
+/* ==================== 1. 主动智能引擎面板 ==================== */
+function renderProactivePane() {
+  const p = store.proactive || { tasks: [], watch_sources: [], scheduled_jobs: [], notifications: [], unread_count: 0 };
+  const feishuOn = store.feishuConfig?.enabled && store.feishuConfig?.webhook_url;
+
+  return `
+    <div class="row">
+      <h3>主动智能引擎</h3>
+      <span class="badge ${feishuOn ? '' : 'warn'}">${feishuOn ? '飞书已连通' : '未配飞书'}</span>
+    </div>
+    <div class="grid2">
+      <button type="button" class="btn primary" id="runBriefingNow">⚡ 立即生成晨报</button>
+      <button type="button" class="btn" id="openDeepResearch">🔬 派发深度调研</button>
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">后台自主任务（${p.tasks.length}）</strong>
+      </div>
+      ${
+        p.tasks.length
+          ? p.tasks
+              .slice(0, 6)
+              .map((t) => {
+                const badgeCls = t.status === 'failed' ? 'err' : t.status === 'running' ? 'warn' : '';
+                const statusTxt = t.status === 'running' ? `执行中 ${t.progress_pct}%` : t.status === 'completed' ? '已完成' : '失败';
+                return `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(t.title)}</span>
+                    <span class="badge ${badgeCls}">${statusTxt}</span>
+                  </div>
+                  ${t.status === 'running' ? `<div class="progress-bar"><div style="width:${t.progress_pct}%"></div></div>` : ''}
+                  ${t.steps?.length ? `<div class="sub" style="font-size:12px;margin-top:4px">${esc(t.steps[t.steps.length - 1].label)}：${esc(t.steps[t.steps.length - 1].detail)}</div>` : ''}
+                  ${t.error ? `<div class="error-text">${esc(t.error)}</div>` : ''}
+                  <div class="wrap" style="margin-top:8px">
+                    ${t.result_markdown ? `<button type="button" class="btn sm primary" data-view-task="${esc(t.id)}">阅读成品报告</button>` : ''}
+                    ${t.result_doc_id ? `<button type="button" class="btn sm" data-open-doc="${t.result_doc_id}">打开知识库文档</button>` : ''}
+                  </div>
+                </div>`;
+              })
+              .join('')
+          : '<div class="card sub">还没有后台任务。点「🔬 派发深度调研」或在聊天中让它去全网调研，它会在后台自主搜集、写报告并推飞书。</div>'
+      }
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">定时自动化（${p.scheduled_jobs.length}）</strong>
+        <button type="button" class="btn sm" id="openNewJob">＋ 定时任务</button>
+      </div>
+      ${
+        p.scheduled_jobs.length
+          ? p.scheduled_jobs
+              .map(
+                (j) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(j.name)}</span>
+                    <span class="badge ${j.enabled ? '' : 'warn'}">${j.enabled ? '运行中' : '已暂停'}</span>
+                  </div>
+                  <div class="sub" style="font-size:12px">Cron: <code>${esc(j.cron_expr)}</code> · 下次运行：${fmtTime(j.next_run_at)}</div>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-toggle-job="${j.id}" data-enabled="${j.enabled ? 1 : 0}">${j.enabled ? '暂停' : '启用'}</button>
+                    <button type="button" class="btn sm danger" data-del-job="${j.id}">删除</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">暂无定时任务。点「＋ 定时任务」设定每天 07:30 自动晨报推飞书。</div>'
+      }
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">信息雷达订阅（${p.watch_sources.length}）</strong>
+        <button type="button" class="btn sm" id="openNewWatch">＋ 添加雷达</button>
+      </div>
+      ${
+        p.watch_sources.length
+          ? p.watch_sources
+              .map(
+                (s) => `<div class="card row">
+                  <div style="min-width:0">
+                    <div class="card-title">${esc(s.name)} <span class="badge">${s.kind === 'rss' ? 'RSS' : '关键词'}</span></div>
+                    <div class="sub" style="font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(s.target)}</div>
+                  </div>
+                  <button type="button" class="btn sm danger" data-del-watch="${s.id}">删</button>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">添加你关心的行业关键词、股票标的或 RSS 源，晨报会自动帮你巡检精选。</div>'
+      }
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">主动消息记录（未读 ${p.unread_count}）</strong>
+        ${p.unread_count ? '<button type="button" class="btn sm" id="markAllRead">全部已读</button>' : ''}
+      </div>
+      ${
+        p.notifications.length
+          ? p.notifications
+              .slice(0, 8)
+              .map(
+                (n) => `<div class="card" style="${n.read ? '' : 'border-left:3px solid var(--green)'}">
+                  <div class="row">
+                    <span class="card-title">${esc(n.title)}</span>
+                    <span class="sub" style="font-size:11px">${fmtTime(n.created_at)}${n.pushed_feishu ? ' · 已推飞书' : ''}</span>
+                  </div>
+                  <p class="sub" style="margin-top:4px">${esc(n.body.slice(0, 120))}…</p>
+                  <div class="wrap" style="margin-top:6px">
+                    <button type="button" class="btn sm" data-view-notif="${n.id}">查看全文</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">主动生成的晨报、预警和调研成果会汇集在这里。</div>'
+      }
+    </div>
+  `;
+}
+
+/* ==================== 2. 知识库面板 ==================== */
 function renderKnowledgePane() {
   const docs = store.docs || [];
   const hitsHTML = store.searchHits
@@ -49,8 +189,8 @@ function renderKnowledgePane() {
                     </div>
                     <p class="sub">${esc(h.content.slice(0, 140))}…</p>
                     <div class="wrap" style="margin-top:8px">
-                      <button type="button" class="btn sm" data-open-doc="${h.doc_id}">查看全文</button>
-                      <button type="button" class="btn sm" data-ask-doc="${esc(h.title)}">围绕它提问</button>
+                      <button type="button" class="btn sm" data-open-doc="${h.doc_id}">查看</button>
+                      <button type="button" class="btn sm" data-ask-doc="${esc(h.title)}">追问</button>
                     </div>
                   </div>`
                 )
@@ -69,12 +209,12 @@ function renderKnowledgePane() {
       </div>
     </div>
     <form id="kbSearchForm" class="row">
-      <input id="kbSearchInput" type="search" placeholder="关键词或自然语言语义检索…" />
+      <input id="kbSearchInput" type="search" placeholder="关键词或语义检索…" />
       <button type="submit" class="btn sm primary" style="white-space:nowrap">检索</button>
     </form>
     ${hitsHTML}
     <div class="stack">
-      <div class="sub">最近沉淀（${docs.length} 篇）</div>
+      <div class="sub">已沉淀（${docs.length} 篇）</div>
       ${
         docs.length
           ? docs
@@ -82,87 +222,247 @@ function renderKnowledgePane() {
                 (d) => `<div class="card">
                   <div class="row">
                     <div class="card-title">${esc(d.title)}</div>
-                    <span class="badge">${d.source_type === 'url' ? '网页' : '笔记'}</span>
+                    <span class="badge">${d.source_type === 'url' ? '网页' : d.source_type === 'digest' ? '主动产出' : '笔记'}</span>
                   </div>
                   <p class="sub">${esc(d.summary || '')}</p>
-                  <div class="row" style="margin-top:8px">
-                    <span class="sub" style="font-size:12px">${esc(d.tags || '')}</span>
-                    <div class="wrap">
-                      <button type="button" class="btn sm" data-open-doc="${d.id}">查看</button>
-                      <button type="button" class="btn sm" data-edit-doc="${d.id}">编辑</button>
-                      <button type="button" class="btn sm danger" data-del-doc="${d.id}">删除</button>
-                    </div>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-open-doc="${d.id}">查看</button>
+                    <button type="button" class="btn sm" data-gen-cards="${d.id}" data-doc-title="${esc(d.title)}">生成学习卡</button>
+                    <button type="button" class="btn sm" data-edit-doc="${d.id}">编辑</button>
+                    <button type="button" class="btn sm danger" data-del-doc="${d.id}">删</button>
                   </div>
                 </div>`
               )
               .join('')
-          : '<div class="card sub">还没有保存资料。点击右上角「＋ 笔记」或「＋ 抓网页」，或在聊天里直接丢链接给我。</div>'
+          : '<div class="card sub">还没有保存资料。</div>'
       }
     </div>
   `;
 }
 
-function renderHealthPane() {
-  const a = store.healthAnalytics;
-  const logs = store.healthLogs || [];
-  const chartHTML = a ? renderHealthSVG(a.series || []) : '';
-
+/* ==================== 3. 学习陪练面板 ==================== */
+function renderStudyPane() {
+  const { goals = [], due_cards = [], cards = [] } = store.study || {};
   return `
     <div class="row">
-      <h3>健康与习惯</h3>
+      <h3>学习陪练（间隔重复）</h3>
       <div class="wrap">
-        <button type="button" class="btn sm ${store.healthDays === 14 ? 'primary' : ''}" data-hdays="14">14天</button>
-        <button type="button" class="btn sm ${store.healthDays === 30 ? 'primary' : ''}" data-hdays="30">30天</button>
-        <button type="button" class="btn sm primary" id="openHealthForm">＋ 记录</button>
+        <button type="button" class="btn sm primary" id="openNewGoal">＋ 目标</button>
+        ${goals.length ? '<button type="button" class="btn sm" id="openNewCard">＋ 卡片</button>' : ''}
       </div>
     </div>
-    <div class="grid2">
-      <div class="stat-box">
-        <div class="sub">近 7 天平均睡眠</div>
-        <div class="stat-val">${a?.avg_sleep_7d != null ? a.avg_sleep_7d + ' h' : '—'}</div>
-      </div>
-      <div class="stat-box">
-        <div class="sub">近 7 天平均精力</div>
-        <div class="stat-val">${a?.avg_energy_7d != null ? a.avg_energy_7d + ' / 5' : '—'}</div>
-      </div>
-    </div>
-    ${(a?.insights || []).map((t) => `<div class="insight-pill">${esc(t)}</div>`).join('')}
-    ${chartHTML}
+
+    ${
+      due_cards.length
+        ? `<div class="card" style="border-left:3px solid var(--green)">
+            <div class="row">
+              <strong>今日待复习：${due_cards.length} 张卡片</strong>
+              <button type="button" class="btn sm primary" data-quiz-card="${due_cards[0].id}">开始抽考 →</button>
+            </div>
+            <p class="sub" style="margin-top:4px">${esc(due_cards[0].goal_title)} · ${esc(due_cards[0].prompt.slice(0, 60))}</p>
+          </div>`
+        : '<div class="insight-pill">今日暂无到期学习卡。可从「知识」中选一篇资料点「生成学习卡」，或在对话里让 AI 出题。</div>'
+    }
+
     <div class="stack">
-      <div class="sub">最近记录（也可直接在聊天里说“睡了7.5h，精力4分”）</div>
+      <strong style="font-size:13px">学习目标（${goals.length}）</strong>
       ${
-        logs.length
-          ? logs
-              .slice(0, 15)
+        goals.length
+          ? goals
               .map(
-                (l) => `<div class="card">
+                (g) => `<div class="card">
                   <div class="row">
-                    <strong>${esc(l.day)}</strong>
-                    <span class="sub">${[
-                      l.sleep_hours != null ? `睡眠 ${l.sleep_hours}h` : '',
-                      l.energy != null ? `精力 ${l.energy}/5` : '',
-                      l.mood || '',
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}</span>
+                    <span class="card-title">${esc(g.title)}</span>
+                    <span class="badge">${g.due_count} 待复习 / 共 ${g.card_count} 卡</span>
                   </div>
-                  ${l.habits?.length ? `<div class="wrap" style="margin-top:6px">${l.habits.map((h) => `<span class="badge">${esc(h)}</span>`).join('')}</div>` : ''}
-                  ${l.note ? `<p class="sub" style="margin-top:6px">${esc(l.note)}</p>` : ''}
-                  <div class="row" style="margin-top:8px;justify-content:flex-end">
-                    <button type="button" class="btn sm danger" data-del-health="${l.id}">删除</button>
+                  ${g.description ? `<p class="sub">${esc(g.description)}</p>` : ''}
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-archive-goal="${g.id}">结束目标</button>
                   </div>
                 </div>`
               )
               .join('')
-          : '<div class="card sub">还没有健康记录。</div>'
+          : '<div class="card sub">建立一个学习目标后，就能把知识库笔记一键转为 AI 陪练卡，并自动按遗忘曲线提醒复习。</div>'
       }
     </div>
+
+    ${
+      cards.length
+        ? `<div class="stack">
+            <strong style="font-size:13px">全部学习卡（${cards.length}）</strong>
+            ${cards
+              .slice(0, 12)
+              .map(
+                (c) => `<div class="card">
+                  <div class="sub" style="font-size:12px">${esc(c.goal_title)} · 下次复习：${fmtTime(c.due_at)}${c.last_score != null ? ` · 上次 ${c.last_score}分` : ''}</div>
+                  <div class="card-title" style="margin-top:4px">${esc(c.prompt)}</div>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm primary" data-quiz-card="${c.id}">练习作答</button>
+                    <button type="button" class="btn sm danger" data-del-card="${c.id}">删除</button>
+                  </div>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
+  `;
+}
+
+/* ==================== 4. 投资研究与复盘面板 ==================== */
+function renderInvestPane() {
+  const { theses = [], upcoming = [] } = store.invest || {};
+  return `
+    <div class="row">
+      <h3>投资研究与复盘</h3>
+      <button type="button" class="btn sm primary" id="openNewThesis">＋ 建标的档案</button>
+    </div>
+    ${
+      upcoming.length
+        ? `<div class="insight-pill">临期复盘：${upcoming.map((u) => `${esc(u.name)}(${esc(u.target_review_date)})`).join('、')}</div>`
+        : ''
+    }
+    <div class="stack">
+      ${
+        theses.length
+          ? theses
+              .map(
+                (t) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(t.name)} ${t.symbol ? `<span class="sub">(${esc(t.symbol)})</span>` : ''}</span>
+                    <span class="badge">${STATUS_MAP[t.status] || t.status}</span>
+                  </div>
+                  <p class="sub" style="margin-top:4px">${esc(t.thesis.slice(0, 120))}</p>
+                  ${t.invalidation_conditions ? `<div class="sub" style="font-size:12px;margin-top:4px;color:var(--amber-ink)">失效条件：${esc(t.invalidation_conditions.slice(0, 90))}</div>` : ''}
+                  <div class="sub" style="font-size:12px;margin-top:4px">预定复盘：${esc(t.target_review_date || '未设')} · 已复盘 ${t.review_count || 0} 次</div>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-view-thesis="${t.id}">详情与魔鬼质询</button>
+                    <button type="button" class="btn sm primary" data-review-thesis="${t.id}">写复盘</button>
+                    <button type="button" class="btn sm danger" data-del-thesis="${t.id}">删</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">记录投资标的核心逻辑、失效条件和复盘日期；系统会自动做“魔鬼代言人”反方质询，到期提醒复盘，并将教训沉淀进个人原则库。</div>'
+      }
+    </div>
+  `;
+}
+
+/* ==================== 5. 多成员健康档案（含小朋友）面板 ==================== */
+function renderHealthPane() {
+  const profs = store.healthProfiles || [];
+  const activeProf = profs.find((p) => p.id === store.activeProfileId) || profs[0];
+  const isSelf = !activeProf || activeProf.relation === 'self';
+  const a = store.healthAnalytics;
+  const logs = store.healthLogs || [];
+  const events = (store.healthEvents || []).filter((e) => !activeProf || e.profile_id === activeProf.id);
+  const upcoming = store.healthUpcoming || [];
+
+  return `
+    <div class="row">
+      <h3>健康与家人档案</h3>
+      <button type="button" class="btn sm" id="openNewProfile">＋ 添成员/娃</button>
+    </div>
+    <div class="wrap">
+      ${profs
+        .map(
+          (p) =>
+            `<button type="button" class="btn sm ${activeProf && p.id === activeProf.id ? 'primary' : ''}" data-sel-profile="${p.id}">${esc(p.name)}·${REL_LABELS[p.relation] || p.relation}</button>`
+        )
+        .join('')}
+    </div>
+
+    ${
+      activeProf
+        ? `<div class="card">
+            <div class="row">
+              <strong>${esc(activeProf.name)}（${REL_LABELS[activeProf.relation] || activeProf.relation}）</strong>
+              <button type="button" class="btn sm primary" data-new-event="${activeProf.id}">＋ 记体检/疫苗/用药</button>
+            </div>
+            <div class="sub" style="font-size:12px;margin-top:4px">
+              出生日期：${esc(activeProf.birth_date || '未填')} · 血型：${esc(activeProf.blood_type || '未填')} · 过敏史：${esc(activeProf.allergies || '无记录')}
+            </div>
+            ${activeProf.notes ? `<p class="sub" style="margin-top:4px">${esc(activeProf.notes)}</p>` : ''}
+          </div>`
+        : ''
+    }
+
+    ${
+      upcoming.length
+        ? `<div class="insight-pill">临期健康提醒：${upcoming.map((u) => `${esc(u.profile_name)}·${esc(u.title)}(${esc(u.next_due_date)})`).join('；')}</div>`
+        : ''
+    }
+
+    ${
+      isSelf
+        ? `<div class="row">
+            <strong style="font-size:13px">每日睡眠与精力</strong>
+            <div class="wrap">
+              <button type="button" class="btn sm ${store.healthDays === 14 ? 'primary' : ''}" data-hdays="14">14天</button>
+              <button type="button" class="btn sm ${store.healthDays === 30 ? 'primary' : ''}" data-hdays="30">30天</button>
+              <button type="button" class="btn sm primary" id="openHealthForm">＋ 记状态</button>
+            </div>
+          </div>
+          <div class="grid2">
+            <div class="stat-box"><div class="sub">近7天平均睡眠</div><div class="stat-val">${a?.avg_sleep_7d != null ? a.avg_sleep_7d + ' h' : '—'}</div></div>
+            <div class="stat-box"><div class="sub">近7天平均精力</div><div class="stat-val">${a?.avg_energy_7d != null ? a.avg_energy_7d + ' / 5' : '—'}</div></div>
+          </div>
+          ${(a?.insights || []).map((t) => `<div class="insight-pill">${esc(t)}</div>`).join('')}
+          ${a ? renderHealthSVG(a.series || []) : ''}`
+        : ''
+    }
+
+    <div class="stack">
+      <strong style="font-size:13px">${activeProf ? esc(activeProf.name) : ''}健康事件时间线（${events.length}）</strong>
+      ${
+        events.length
+          ? events
+              .map(
+                (e) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(e.title)}</span>
+                    <span class="badge">${EVENT_LABELS[e.kind] || e.kind}</span>
+                  </div>
+                  <div class="sub" style="font-size:12px">日期：${esc(e.event_date)}${e.next_due_date ? ` · 下次复查/接种：${esc(e.next_due_date)}` : ''}</div>
+                  ${e.details ? `<p class="sub" style="margin-top:4px">${esc(e.details)}</p>` : ''}
+                  <div class="row" style="justify-content:flex-end;margin-top:6px">
+                    <button type="button" class="btn sm danger" data-del-event="${e.id}">删除</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">暂无体检、疫苗、身高体重或生病用药记录。也可以直接在对话框说“记录小朋友今天发烧38.5℃，吃了布洛芬，3天后复查”。</div>'
+      }
+    </div>
+
+    ${
+      isSelf && logs.length
+        ? `<div class="stack">
+            <strong style="font-size:13px">近期日常状态</strong>
+            ${logs
+              .slice(0, 8)
+              .map(
+                (l) => `<div class="card">
+                  <div class="row">
+                    <strong>${esc(l.day)}</strong>
+                    <span class="sub">${[l.sleep_hours != null ? `睡眠 ${l.sleep_hours}h` : '', l.energy != null ? `精力 ${l.energy}/5` : ''].filter(Boolean).join(' · ')}</span>
+                  </div>
+                  ${l.habits?.length ? `<div class="wrap" style="margin-top:4px">${l.habits.map((h) => `<span class="badge">${esc(h)}</span>`).join('')}</div>` : ''}
+                  ${l.note ? `<p class="sub" style="margin-top:4px">${esc(l.note)}</p>` : ''}
+                  <div class="row" style="justify-content:flex-end;margin-top:6px"><button type="button" class="btn sm danger" data-del-health="${l.id}">删除</button></div>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
   `;
 }
 
 function renderHealthSVG(series) {
   if (!series.length) return '';
-  const w = 340, h = 115, padX = 14, padY = 14;
+  const w = 340, h = 110, padX = 14, padY = 14;
   const step = (w - padX * 2) / Math.max(1, series.length);
   const bars = series
     .map((d, i) => {
@@ -170,10 +470,9 @@ function renderHealthSVG(series) {
       const barH = Math.min(1, d.sleep_hours / 10) * (h - padY * 2);
       const x = padX + i * step + 2;
       const y = h - padY - barH;
-      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(4, step - 4).toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#cfe0c6"><title>${d.day}: 睡眠 ${d.sleep_hours}h</title></rect>`;
+      return `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${Math.max(4, step - 4).toFixed(1)}" height="${barH.toFixed(1)}" rx="3" fill="#cfe0c6"><title>${d.day}: ${d.sleep_hours}h</title></rect>`;
     })
     .join('');
-
   const pts = series
     .map((d, i) => {
       if (d.energy == null) return null;
@@ -183,21 +482,11 @@ function renderHealthSVG(series) {
     })
     .filter(Boolean);
   const polyline = pts.length > 1 ? `<polyline fill="none" stroke="#235745" stroke-width="2" points="${pts.join(' ')}"/>` : '';
-  const dots = pts
-    .map((p) => {
-      const [x, y] = p.split(',');
-      return `<circle cx="${x}" cy="${y}" r="3" fill="#235745"/>`;
-    })
-    .join('');
-
-  return `<div class="card">
-    <div class="row" style="margin-bottom:6px">
-      <span class="sub" style="font-size:12px">浅绿柱：睡眠时长 · 深绿线：精力(1-5)</span>
-    </div>
-    <svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block">${bars}${polyline}${dots}</svg>
-  </div>`;
+  const dots = pts.map((p) => { const [x, y] = p.split(','); return `<circle cx="${x}" cy="${y}" r="3" fill="#235745"/>`; }).join('');
+  return `<div class="card"><div class="sub" style="font-size:12px;margin-bottom:4px">浅绿柱：睡眠 · 深绿线：精力</div><svg viewBox="0 0 ${w} ${h}" style="width:100%;height:auto;display:block">${bars}${polyline}${dots}</svg></div>`;
 }
 
+/* ==================== 6. 记忆面板 ==================== */
 function renderMemoryPane() {
   const items = store.memories || [];
   const kinds = store.memoryKinds || {};
@@ -206,7 +495,7 @@ function renderMemoryPane() {
       <h3>长期个人记忆</h3>
       <button type="button" class="btn sm primary" id="openNewMemory">＋ 添加</button>
     </div>
-    <p class="sub">所有记忆完全透明可控，会在对话中自动注入，让助手越来越懂你的习惯、目标与原则。</p>
+    <p class="sub">透明可控的长期记忆，会在每次对话、深度调研和每日晨报中自动注入。</p>
     <div class="stack">
       ${
         items.length
@@ -214,31 +503,77 @@ function renderMemoryPane() {
               .map(
                 (m) => `<div class="card">
                   <div class="row">
-                    <span class="badge ${m.pinned ? '' : ''}">${m.pinned ? '★ ' : ''}${esc(kinds[m.kind] || m.kind)}</span>
+                    <span class="badge">${m.pinned ? '★ ' : ''}${esc(kinds[m.kind] || m.kind)}</span>
                     <div class="wrap">
                       <button type="button" class="btn sm" data-pin-mem="${m.id}" data-pinned="${m.pinned ? 1 : 0}">${m.pinned ? '取消置顶' : '置顶'}</button>
-                      <button type="button" class="btn sm danger" data-del-mem="${m.id}">删除</button>
+                      <button type="button" class="btn sm danger" data-del-mem="${m.id}">删</button>
                     </div>
                   </div>
-                  <p style="margin-top:8px;font-size:14px">${esc(m.content)}</p>
+                  <p style="margin-top:6px;font-size:14px">${esc(m.content)}</p>
                 </div>`
               )
               .join('')
-          : '<div class="card sub">尚无长期记忆。对话中表达偏好或目标后会自动提炼，也可点击右上角手动添加。</div>'
+          : '<div class="card sub">尚无长期记忆。</div>'
       }
     </div>
   `;
 }
 
+/* ==================== 7. 设置面板（飞书 + 搜索 + 模型 + 安全） ==================== */
 function renderSettingsPane() {
   const ms = store.modelSettings;
   const profiles = ms?.profiles || [];
   const presets = ms?.presets || {};
   const presetNames = Object.keys(presets);
+  const f = store.feishuConfig || {};
+  const s = store.searchSettings?.search || { provider: 'free', enabled: true };
+  const sProviders = store.searchSettings?.providers || {};
 
   return `
+    <h3>飞书主动推送与机器人</h3>
+    <form class="card stack" id="feishuForm">
+      <div class="row">
+        <strong>飞书自定义机器人（30秒接入）</strong>
+        <span class="badge ${f.enabled && f.webhook_url ? '' : 'warn'}">${f.enabled && f.webhook_url ? '已启用' : '未配置'}</span>
+      </div>
+      <p class="sub">在飞书群 → 设置 → 群机器人 → 添加自定义机器人，复制 Webhook 地址贴到下方即可接收每日晨报、深度调研报告和提醒。</p>
+      <label>Webhook 地址</label>
+      <input name="webhook_url" value="${esc(f.webhook_url || '')}" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+      <label>签名校验 Secret（可选${f.has_webhook_secret ? ' · 已保存' : ''}）</label>
+      <input name="webhook_secret" type="password" placeholder="${f.has_webhook_secret ? '留空保留原密钥' : '如果群机器人开启了签名校验则填写'}" />
+      <details>
+        <summary class="sub">进阶：飞书自建应用双向对话配置（可选）</summary>
+        <p class="sub" style="margin-top:6px">事件回调地址：<code>${esc(location.origin)}/api/channels/feishu/webhook</code></p>
+        <label>App ID</label>
+        <input name="app_id" value="${esc(f.app_id || '')}" placeholder="cli_..." />
+        <label>App Secret${f.has_app_secret ? '（已保存）' : ''}</label>
+        <input name="app_secret" type="password" placeholder="留空保留原密钥" />
+        <label>Verification Token${f.has_verification_token ? '（已保存）' : ''}</label>
+        <input name="verification_token" type="password" placeholder="留空保留原密钥" />
+      </details>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input name="enabled" type="checkbox" style="width:16px;height:16px" ${f.enabled ? 'checked' : ''} /> 启用飞书主动推送
+      </label>
+      <div class="wrap">
+        <button type="submit" class="btn sm primary">保存飞书配置</button>
+        ${f.webhook_url ? '<button type="button" class="btn sm" id="testFeishuBtn">发送测试卡片</button>' : ''}
+      </div>
+    </form>
+
+    <h3>联网搜索引擎（供深度调研与雷达使用）</h3>
+    <form class="card stack" id="searchForm">
+      <label>搜索引擎</label>
+      <select name="provider">
+        ${Object.entries(sProviders).map(([k, v]) => `<option value="${esc(k)}" ${s.provider === k ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}
+      </select>
+      <label>搜索 API Key（选免 Key 兜底可留空${s.has_key ? ' · 已保存' : ''}）</label>
+      <input name="api_key" type="password" placeholder="${s.has_key ? '留空保留原密钥' : '博查或 Tavily Key'}" />
+      <div class="wrap">
+        <button type="submit" class="btn sm primary">保存搜索配置</button>
+      </div>
+    </form>
+
     <h3>多模型分层配置</h3>
-    <p class="sub">兼容 OpenAI 接口格式（DeepSeek / 百炼 / OpenAI / Gemini / 本地 Ollama）。密钥仅保存在服务端数据库。</p>
     <div class="stack">
       ${profiles
         .map((p) => {
@@ -254,12 +589,12 @@ function renderSettingsPane() {
               ${presetNames.map((n) => `<option value="${esc(n)}" ${p.provider === n ? 'selected' : ''}>${esc(n)}</option>`).join('')}
             </select>
             <label>接口 Base URL</label>
-            <input name="base_url" value="${esc(p.base_url)}" placeholder="https://.../v1" required />
+            <input name="base_url" value="${esc(p.base_url)}" required />
             <label>模型 ID</label>
-            <input name="model" value="${esc(p.model)}" placeholder="例如 deepseek-chat / qwen-max" required />
-            <label>API Key${p.has_key ? '（已保存，留空保留原密钥）' : ''}</label>
-            <input name="api_key" type="password" autocomplete="new-password" placeholder="${p.has_key ? '留空保留原密钥' : '本机 Ollama 可留空'}" />
-            <div class="wrap" style="margin-top:12px">
+            <input name="model" value="${esc(p.model)}" placeholder="DeepSeek 填 deepseek-chat" required />
+            <label>API Key${p.has_key ? '（已保存，留空保留）' : ''}</label>
+            <input name="api_key" type="password" autocomplete="new-password" placeholder="${p.has_key ? '留空保留原密钥' : '输入 API Key'}" />
+            <div class="wrap" style="margin-top:10px">
               <button type="submit" class="btn sm primary">保存</button>
               ${p.model ? `<button type="button" class="btn sm" data-test-tier="${esc(p.tier)}">测试连接</button><button type="button" class="btn sm danger" data-clear-tier="${esc(p.tier)}">清除</button>` : ''}
             </div>
@@ -267,6 +602,7 @@ function renderSettingsPane() {
         })
         .join('')}
     </div>
+
     <div class="card stack">
       <strong>账号安全</strong>
       <div class="wrap">
@@ -278,33 +614,430 @@ function renderSettingsPane() {
   `;
 }
 
+/* ==================== 弹窗表单集合 ==================== */
+export function openDeepResearchModal(onDone) {
+  openModal(
+    '派发后台深度调研任务',
+    `<form id="drForm" class="stack">
+      <label>任务标题</label>
+      <input id="drTitle" required maxlength="100" placeholder="例如：5岁儿童护眼权威指南调研" />
+      <label>具体调研目标与要求</label>
+      <textarea id="drGoal" required placeholder="例如：全网检索权威眼科与儿科指南，结合我家小朋友的档案，整理每日可执行护眼清单并对比常见误区。"></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="drNotify" type="checkbox" style="width:16px;height:16px" checked /> 完成后自动推送报告到飞书并存入知识库
+      </label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">启动后台执行</button></div>
+    </form>`
+  );
+  document.getElementById('drForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/proactive/tasks', {
+        method: 'POST',
+        body: {
+          task_type: 'deep_research',
+          title: document.getElementById('drTitle').value,
+          goal: document.getElementById('drGoal').value,
+          notify_feishu: document.getElementById('drNotify').checked,
+        },
+      });
+      closeModal();
+      toast('深度调研已在后台启动，可继续做其他事');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewJobModal(onDone) {
+  openModal(
+    '新建定时主动任务',
+    `<form id="jobForm" class="stack">
+      <label>任务名称</label>
+      <input id="jobName" required maxlength="80" value="每日个人晨报" />
+      <label>任务类型</label>
+      <select id="jobType">
+        <option value="briefing">每日晨报与个人守望巡检</option>
+        <option value="deep_research">定时专题深度调研</option>
+      </select>
+      <label>执行周期（标准 5 段 Cron：分 时 日 月 周）</label>
+      <input id="jobCron" required value="30 7 * * *" />
+      <div class="wrap">
+        <button type="button" class="btn sm" data-set-cron="30 7 * * *">每天 07:30</button>
+        <button type="button" class="btn sm" data-set-cron="0 20 * * 0">每周日 20:00</button>
+        <button type="button" class="btn sm" data-set-cron="0 9 * * 1-5">工作日 09:00</button>
+      </div>
+      <label>附加关注说明（选填）</label>
+      <textarea id="jobPrompt" placeholder="例如：重点关注 AI Agent 新进展与孩子健康复查提醒"></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="jobFeishu" type="checkbox" style="width:16px;height:16px" checked /> 完成后推送到飞书
+      </label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存并启用</button></div>
+    </form>`
+  );
+  document.querySelectorAll('[data-set-cron]').forEach((b) => {
+    b.onclick = () => { document.getElementById('jobCron').value = b.dataset.setCron; };
+  });
+  document.getElementById('jobForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/proactive/jobs', {
+        method: 'POST',
+        body: {
+          name: document.getElementById('jobName').value,
+          job_type: document.getElementById('jobType').value,
+          cron_expr: document.getElementById('jobCron').value,
+          prompt: document.getElementById('jobPrompt').value,
+          notify_feishu: document.getElementById('jobFeishu').checked,
+        },
+      });
+      closeModal();
+      toast('定时主动任务已生效');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewWatchModal(onDone) {
+  openModal(
+    '添加信息雷达订阅',
+    `<form id="watchForm" class="stack">
+      <label>订阅类型</label>
+      <select id="watchKind">
+        <option value="keyword">全网关键词雷达</option>
+        <option value="rss">RSS / Atom 订阅源</option>
+      </select>
+      <label>显示名称</label>
+      <input id="watchName" required placeholder="例如：AI Agent 前沿 / 腾讯财报" />
+      <label>关键词或 RSS 地址</label>
+      <input id="watchTarget" required placeholder="输入搜索关键词，或 https://.../feed.xml" />
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">加入雷达</button></div>
+    </form>`
+  );
+  document.getElementById('watchForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/proactive/watch', {
+        method: 'POST',
+        body: {
+          kind: document.getElementById('watchKind').value,
+          name: document.getElementById('watchName').value,
+          target: document.getElementById('watchTarget').value,
+        },
+      });
+      closeModal();
+      toast('已加入信息雷达');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewProfileModal(onDone) {
+  openModal(
+    '添加家庭成员 / 小朋友健康档案',
+    `<form id="profForm" class="stack">
+      <label>称呼 / 小名</label>
+      <input id="pName" required placeholder="例如：乐乐 / 小朋友" />
+      <div class="grid2">
+        <div>
+          <label>关系</label>
+          <select id="pRel"><option value="child">小朋友</option><option value="partner">伴侣</option><option value="parent">长辈</option><option value="other">家人</option></select>
+        </div>
+        <div>
+          <label>出生日期</label>
+          <input id="pBirth" type="date" />
+        </div>
+      </div>
+      <div class="grid2">
+        <div><label>血型</label><input id="pBlood" placeholder="如 O型" /></div>
+        <div><label>过敏史</label><input id="pAllergy" placeholder="如 无 / 青霉素" /></div>
+      </div>
+      <label>基础备注（常用医院、病史等）</label>
+      <textarea id="pNotes"></textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存档案</button></div>
+    </form>`
+  );
+  document.getElementById('profForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api('/health/profiles', {
+        method: 'POST',
+        body: {
+          name: document.getElementById('pName').value,
+          relation: document.getElementById('pRel').value,
+          birth_date: document.getElementById('pBirth').value,
+          blood_type: document.getElementById('pBlood').value,
+          allergies: document.getElementById('pAllergy').value,
+          notes: document.getElementById('pNotes').value,
+        },
+      });
+      store.activeProfileId = res.profile.id;
+      closeModal();
+      toast('健康档案已建立');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewEventModal(profileId, onDone) {
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  openModal(
+    '记录体检 / 疫苗 / 发烧用药 / 生长发育',
+    `<form id="evForm" class="stack">
+      <label>事件类型</label>
+      <select id="evKind">
+        <option value="checkup">体检 / 复查</option>
+        <option value="vaccine">疫苗接种</option>
+        <option value="illness">生病 / 发热</option>
+        <option value="medication">用药记录</option>
+        <option value="growth">身高体重记录</option>
+      </select>
+      <label>标题</label>
+      <input id="evTitle" required placeholder="例如：5岁儿保视力体检 / 发热服布洛芬" />
+      <div class="grid2">
+        <div><label>发生日期</label><input id="evDate" type="date" value="${today}" required /></div>
+        <div><label>下次复查/接种日期（自动提醒）</label><input id="evDue" type="date" /></div>
+      </div>
+      <label>详细记录（指标数值、剂量、医嘱）</label>
+      <textarea id="evDetails" placeholder="例如：身高 110cm，体重 18.5kg，医生建议 3 个月后复查远视储备。"></textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存记录</button></div>
+    </form>`
+  );
+  document.getElementById('evForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/health/events', {
+        method: 'POST',
+        body: {
+          profile_id: profileId,
+          kind: document.getElementById('evKind').value,
+          title: document.getElementById('evTitle').value,
+          event_date: document.getElementById('evDate').value,
+          next_due_date: document.getElementById('evDue').value,
+          details: document.getElementById('evDetails').value,
+        },
+      });
+      closeModal();
+      toast('健康事件已记录');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewGoalModal(onDone) {
+  openModal(
+    '新建学习目标',
+    `<form id="goalForm" class="stack">
+      <label>目标名称</label>
+      <input id="gTitle" required placeholder="例如：吃透 AI Agent 架构与工程实践" />
+      <label>说明（选填）</label>
+      <textarea id="gDesc" placeholder="希望达到的掌握程度、每天可投入时间…"></textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">创建目标</button></div>
+    </form>`
+  );
+  document.getElementById('goalForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/study/goals', { method: 'POST', body: { title: document.getElementById('gTitle').value, description: document.getElementById('gDesc').value } });
+      closeModal();
+      toast('学习目标已创建');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewCardModal(onDone) {
+  const goals = store.study?.goals || [];
+  openModal(
+    '手动添加学习卡',
+    `<form id="cardForm" class="stack">
+      <label>所属目标</label>
+      <select id="cGoal">${goals.map((g) => `<option value="${g.id}">${esc(g.title)}</option>`).join('')}</select>
+      <label>问题（主动回忆题面）</label>
+      <textarea id="cPrompt" required></textarea>
+      <label>参考要点</label>
+      <textarea id="cRef" required></textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存卡片</button></div>
+    </form>`
+  );
+  document.getElementById('cardForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/study/cards', {
+        method: 'POST',
+        body: {
+          goal_id: Number(document.getElementById('cGoal').value),
+          prompt: document.getElementById('cPrompt').value,
+          reference_answer: document.getElementById('cRef').value,
+        },
+      });
+      closeModal();
+      toast('学习卡已添加');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openQuizCardModal(card, onDone) {
+  openModal(
+    `学习陪练 · ${card.goal_title || ''}`,
+    `<form id="quizForm" class="stack">
+      <div class="card"><strong>${esc(card.prompt)}</strong></div>
+      <label>用自己的话写下回答（AI 将按语义理解判分并给出盲区提示）</label>
+      <textarea id="quizAns" required style="min-height:110px" placeholder="写下你的理解和核心要点…"></textarea>
+      <div id="quizResult"></div>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">提交判分</button></div>
+    </form>`
+  );
+  document.getElementById('quizForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    btn.textContent = 'AI 判分中…';
+    try {
+      const res = await api(`/study/cards/${card.id}/answer`, {
+        method: 'POST',
+        body: { user_answer: document.getElementById('quizAns').value },
+      });
+      document.getElementById('quizResult').innerHTML = `
+        <div class="insight-pill"><strong>得分：${res.score} 分</strong> · 下次复习：${res.next_interval_days} 天后</div>
+        <div class="card" style="margin-top:8px">
+          <div><strong>点评：</strong>${esc(res.feedback)}</div>
+          ${res.follow_up ? `<div style="margin-top:6px;color:var(--green)"><strong>思考追问：</strong>${esc(res.follow_up)}</div>` : ''}
+          <div class="sub" style="margin-top:8px"><strong>参考要点：</strong>${esc(res.reference_answer)}</div>
+        </div>`;
+      btn.textContent = '已完成';
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '提交判分';
+    }
+  };
+}
+
+export function openNewThesisModal(onDone) {
+  openModal(
+    '建立投资标的档案',
+    `<form id="thesisForm" class="stack">
+      <div class="grid2">
+        <div><label>标的名称</label><input id="tName" required placeholder="例如：腾讯控股 / 沪深300" /></div>
+        <div><label>代码（选填）</label><input id="tSym" placeholder="例如：00700.HK" /></div>
+      </div>
+      <div class="grid2">
+        <div><label>当前状态</label><select id="tStatus"><option value="watching">观察中</option><option value="holding">持有跟踪</option><option value="closed">已了结</option></select></div>
+        <div><label>预定复盘日期</label><input id="tDue" type="date" /></div>
+      </div>
+      <label>核心投资逻辑</label>
+      <textarea id="tThesis" required placeholder="为什么看好或关注？核心护城河与估值逻辑是什么？"></textarea>
+      <label>关键假设</label>
+      <textarea id="tAssump" placeholder="例如：未来两年自由现金流保持双位数增长…"></textarea>
+      <label>失效条件（证伪信号）</label>
+      <textarea id="tInv" placeholder="什么情况发生说明当初判断错了，必须重新评估或退出？"></textarea>
+      <p class="sub">保存后 AI 将自动从“魔鬼代言人”反方视角提出风险质询。</p>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存并生成质询</button></div>
+    </form>`
+  );
+  document.getElementById('thesisForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const btn = e.target.querySelector('button[type=submit]');
+    btn.disabled = true;
+    btn.textContent = '分析中…';
+    try {
+      await api('/invest/theses', {
+        method: 'POST',
+        body: {
+          name: document.getElementById('tName').value,
+          symbol: document.getElementById('tSym').value,
+          status: document.getElementById('tStatus').value,
+          target_review_date: document.getElementById('tDue').value,
+          thesis: document.getElementById('tThesis').value,
+          key_assumptions: document.getElementById('tAssump').value,
+          invalidation_conditions: document.getElementById('tInv').value,
+        },
+      });
+      closeModal();
+      toast('投资档案已建立');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '保存并生成质询';
+    }
+  };
+}
+
+export function openInvestReviewModal(thesisId, onDone) {
+  openModal(
+    '追加投资复盘',
+    `<form id="revForm" class="stack">
+      <label>事实对照（最新财报、基本面变化与当初预期对比）</label>
+      <textarea id="rReality" required></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="rTrig" type="checkbox" style="width:16px;height:16px" /> 是否已触发当初设定的失效条件？
+      </label>
+      <label>复盘结论</label>
+      <input id="rConcl" placeholder="例如：继续持有观察 / 降低仓位预期" />
+      <label>沉淀为个人投资原则（填写后自动存入长期记忆）</label>
+      <input id="rLesson" placeholder="例如：不要在缺乏安全边际时为成长故事支付过高溢价" />
+      <label>下次复盘日期（选填）</label>
+      <input id="rNext" type="date" />
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存复盘</button></div>
+    </form>`
+  );
+  document.getElementById('revForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api(`/invest/theses/${thesisId}/reviews`, {
+        method: 'POST',
+        body: {
+          reality_check: document.getElementById('rReality').value,
+          triggered_invalidation: document.getElementById('rTrig').checked,
+          conclusion: document.getElementById('rConcl').value,
+          lesson_learned: document.getElementById('rLesson').value,
+          next_review_date: document.getElementById('rNext').value,
+        },
+      });
+      closeModal();
+      toast('复盘已保存');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
 export function openNewNoteModal(doc = null, onSaved) {
   openModal(
     doc ? '编辑知识资料' : '保存知识笔记',
     `<form id="noteForm" class="stack">
-      <label>标题</label>
-      <input id="noteTitle" required maxlength="120" value="${esc(doc?.title || '')}" />
-      <label>关键词标签（空格分隔，留空可由 AI 自动提炼）</label>
-      <input id="noteTags" maxlength="160" value="${esc(doc?.tags || '')}" placeholder="例如：价值投资 安全边际 读书笔记" />
-      <label>正文（支持 Markdown / 长文）</label>
-      <textarea id="noteContent" required style="min-height:180px">${esc(doc?.raw_content || '')}</textarea>
-      <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn primary">保存并建立索引</button>
-      </div>
+      <label>标题</label><input id="noteTitle" required maxlength="120" value="${esc(doc?.title || '')}" />
+      <label>标签（空格分隔）</label><input id="noteTags" maxlength="160" value="${esc(doc?.tags || '')}" />
+      <label>正文</label><textarea id="noteContent" required style="min-height:170px">${esc(doc?.raw_content || '')}</textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存并建立索引</button></div>
     </form>`
   );
   document.getElementById('noteForm').onsubmit = async (e) => {
     e.preventDefault();
-    const body = {
-      title: document.getElementById('noteTitle').value,
-      tags: document.getElementById('noteTags').value,
-      content: document.getElementById('noteContent').value,
-    };
+    const body = { title: document.getElementById('noteTitle').value, tags: document.getElementById('noteTags').value, content: document.getElementById('noteContent').value };
     try {
       if (doc) await api(`/knowledge/docs/${doc.id}`, { method: 'PUT', body });
       else await api('/knowledge/docs', { method: 'POST', body });
       closeModal();
-      toast('资料已保存并更新索引');
+      toast('资料已保存');
       await onSaved();
     } catch (err) {
       toast(err.message);
@@ -316,14 +1049,9 @@ export function openIngestUrlModal(onSaved) {
   openModal(
     '抓取网页沉淀到知识库',
     `<form id="urlForm" class="stack">
-      <label>公开网页地址</label>
-      <input id="ingestUrl" type="url" required placeholder="https://..." />
-      <label>可选标签</label>
-      <input id="ingestTags" maxlength="160" placeholder="例如：AI 研报 架构" />
-      <p class="sub">自动抽取正文、分段建索引，并生成摘要与语义向量（若已配置 Embedding 模型）。</p>
-      <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn primary">抓取并入库</button>
-      </div>
+      <label>公开网页地址</label><input id="ingestUrl" type="url" required placeholder="https://..." />
+      <label>可选标签</label><input id="ingestTags" maxlength="160" />
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">抓取并入库</button></div>
     </form>`
   );
   document.getElementById('urlForm').onsubmit = async (e) => {
@@ -332,10 +1060,7 @@ export function openIngestUrlModal(onSaved) {
     btn.disabled = true;
     btn.textContent = '抓取中…';
     try {
-      await api('/knowledge/ingest-url', {
-        method: 'POST',
-        body: { url: document.getElementById('ingestUrl').value, tags: document.getElementById('ingestTags').value },
-      });
+      await api('/knowledge/ingest-url', { method: 'POST', body: { url: document.getElementById('ingestUrl').value, tags: document.getElementById('ingestTags').value } });
       closeModal();
       toast('网页已沉淀至知识库');
       await onSaved();
@@ -350,52 +1075,25 @@ export function openIngestUrlModal(onSaved) {
 export function openHealthModal(onSaved) {
   const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
   openModal(
-    '记录健康与习惯',
+    '记录成人每日状态',
     `<form id="healthForm" class="stack">
-      <label>日期</label>
-      <input id="hDay" type="date" value="${today}" max="${today}" required />
+      <label>日期</label><input id="hDay" type="date" value="${today}" max="${today}" required />
       <div class="grid2">
-        <div>
-          <label>睡眠（小时）</label>
-          <input id="hSleep" type="number" min="0" max="24" step="0.1" placeholder="如 7.5" />
-        </div>
-        <div>
-          <label>精力评分（1-5）</label>
-          <select id="hEnergy">
-            <option value="">暂不填</option>
-            <option value="1">1 · 很疲惫</option>
-            <option value="2">2 · 偏低</option>
-            <option value="3">3 · 一般</option>
-            <option value="4">4 · 充沛</option>
-            <option value="5">5 · 极佳</option>
-          </select>
-        </div>
+        <div><label>睡眠（小时）</label><input id="hSleep" type="number" min="0" max="24" step="0.1" placeholder="如 7.5" /></div>
+        <div><label>精力评分</label><select id="hEnergy"><option value="">暂不填</option><option value="1">1·疲惫</option><option value="2">2·偏低</option><option value="3">3·一般</option><option value="4">4·充沛</option><option value="5">5·极佳</option></select></div>
       </div>
-      <label>今日完成习惯（空格或逗号分隔）</label>
-      <input id="hHabits" placeholder="例如：跑步 冥想 阅读" />
-      <label>日常感受</label>
-      <textarea id="hNote" placeholder="记录今天的状态、饮食或运动感受…"></textarea>
-      <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn primary">保存记录</button>
-      </div>
+      <label>习惯打卡（空格分隔）</label><input id="hHabits" placeholder="跑步 冥想 阅读" />
+      <label>日常感受</label><textarea id="hNote"></textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存记录</button></div>
     </form>`
   );
   document.getElementById('healthForm').onsubmit = async (e) => {
     e.preventDefault();
-    const sleepVal = document.getElementById('hSleep').value;
-    const energyVal = document.getElementById('hEnergy').value;
-    const habitsRaw = document.getElementById('hHabits').value.trim();
-    const habits = habitsRaw ? habitsRaw.split(/[\s,，、]+/).filter(Boolean) : [];
+    const s = document.getElementById('hSleep').value, en = document.getElementById('hEnergy').value, hr = document.getElementById('hHabits').value.trim();
     try {
       await api('/health/logs', {
         method: 'POST',
-        body: {
-          day: document.getElementById('hDay').value,
-          sleep_hours: sleepVal === '' ? null : Number(sleepVal),
-          energy: energyVal === '' ? null : Number(energyVal),
-          habits,
-          note: document.getElementById('hNote').value,
-        },
+        body: { day: document.getElementById('hDay').value, sleep_hours: s === '' ? null : Number(s), energy: en === '' ? null : Number(en), habits: hr ? hr.split(/[\s,，、]+/).filter(Boolean) : [], note: document.getElementById('hNote').value },
       });
       closeModal();
       toast('健康状态已记录');
@@ -410,34 +1108,16 @@ export function openNewMemoryModal(onSaved) {
   openModal(
     '添加长期个人记忆',
     `<form id="memForm" class="stack">
-      <label>记忆类型</label>
-      <select id="memKind">
-        <option value="preference">偏好习惯</option>
-        <option value="fact">背景事实</option>
-        <option value="goal">阶段目标</option>
-        <option value="principle">个人原则</option>
-      </select>
-      <label>内容</label>
-      <textarea id="memContent" required maxlength="500" placeholder="例如：回答问题优先给结论再展开；投资决策必须写明证伪条件。"></textarea>
-      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
-        <input id="memPinned" type="checkbox" style="width:16px;height:16px" /> 置顶（始终优先注入对话）
-      </label>
-      <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn primary">保存记忆</button>
-      </div>
+      <label>类型</label><select id="memKind"><option value="preference">偏好习惯</option><option value="fact">背景事实</option><option value="goal">阶段目标</option><option value="principle">个人原则</option></select>
+      <label>内容</label><textarea id="memContent" required maxlength="500"></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500"><input id="memPinned" type="checkbox" style="width:16px;height:16px" /> 置顶</label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存记忆</button></div>
     </form>`
   );
   document.getElementById('memForm').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api('/memory', {
-        method: 'POST',
-        body: {
-          kind: document.getElementById('memKind').value,
-          content: document.getElementById('memContent').value,
-          pinned: document.getElementById('memPinned').checked,
-        },
-      });
+      await api('/memory', { method: 'POST', body: { kind: document.getElementById('memKind').value, content: document.getElementById('memContent').value, pinned: document.getElementById('memPinned').checked } });
       closeModal();
       toast('长期记忆已添加');
       await onSaved();
@@ -451,23 +1131,15 @@ export function openChangePasswordModal() {
   openModal(
     '修改密码',
     `<form id="pwForm" class="stack">
-      <label>原密码</label>
-      <input id="oldPw" type="password" required minlength="8" />
-      <label>新密码（至少 8 位）</label>
-      <input id="newPw" type="password" required minlength="8" />
-      <p class="sub">修改密码后将自动退出其他所有已登录设备。</p>
-      <div class="row" style="justify-content:flex-end">
-        <button type="submit" class="btn primary">确认修改</button>
-      </div>
+      <label>原密码</label><input id="oldPw" type="password" required minlength="8" />
+      <label>新密码（至少 8 位）</label><input id="newPw" type="password" required minlength="8" />
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">确认修改</button></div>
     </form>`
   );
   document.getElementById('pwForm').onsubmit = async (e) => {
     e.preventDefault();
     try {
-      await api('/auth/password', {
-        method: 'POST',
-        body: { old_password: document.getElementById('oldPw').value, new_password: document.getElementById('newPw').value },
-      });
+      await api('/auth/password', { method: 'POST', body: { old_password: document.getElementById('oldPw').value, new_password: document.getElementById('newPw').value } });
       closeModal();
       toast('密码已更新');
     } catch (err) {
