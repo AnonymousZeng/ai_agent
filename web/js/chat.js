@@ -38,8 +38,22 @@ export function renderChatHTML() {
     </div>
     <div class="messages" id="messagesList">${bodyHTML}</div>
     <div class="composer-wrap">
+      ${
+        store.pendingAttachment
+          ? `<div class="action-card" style="margin-bottom:8px;max-width:860px;margin-left:auto;margin-right:auto">
+              <span>📎 <strong>${esc(store.pendingAttachment.filename)}</strong>（已提取 ${store.pendingAttachment.char_count || 0} 字${store.pendingAttachment.doc_id ? ` · 知识库 #${store.pendingAttachment.doc_id}` : ''}）</span>
+              <button type="button" class="btn sm" id="clearAttachmentBtn">移除</button>
+            </div>`
+          : ''
+      }
       <form class="composer" id="chatForm">
-        <textarea id="chatInput" rows="1" placeholder="直接派活：调研某主题、设每日晨报、记小朋友发烧用药、复盘投资…（Enter 发送）" ${store.streaming ? 'disabled' : ''}></textarea>
+        <input type="file" id="chatFileInput" accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.json,image/*" style="display:none" />
+        <button type="button" class="icon-btn" id="chatAttachBtn" title="上传 PDF / Word / Excel / PPT / 图片进行解析" ${store.streaming ? 'disabled' : ''}>📎</button>
+        <textarea id="chatInput" rows="1" placeholder="${
+          store.pendingAttachment
+            ? '输入你对这份附件的处理要求（留空直接发送则自动提炼核心要点）…'
+            : '直接派活：设提醒、调研、做 PPT/表格、上传 PDF/图片或复盘投资…（Enter 发送）'
+        }" ${store.streaming ? 'disabled' : ''}></textarea>
         <button type="submit" class="btn primary" ${store.streaming ? 'disabled' : ''}>${store.streaming ? '执行中…' : '发送'}</button>
       </form>
     </div>
@@ -143,18 +157,30 @@ export async function openDocPreview(docId) {
 }
 
 export async function sendChatMessage(text, hooks) {
-  const clean = text.trim();
-  if (!clean || store.streaming) return;
+  let clean = (text || '').trim();
+  const att = store.pendingAttachment;
+  if (!clean && !att) return;
+  if (store.streaming) return;
+
+  let displayMsg = clean;
+  let sendPayload = clean;
+  if (att) {
+    const req = clean || '请先提炼这份附件最核心的 3~5 条要点（含关键数字、日期、风险或异常项），并给出下一步可执行建议。';
+    displayMsg = `📎 ${att.filename}\n${req}`;
+    const docTag = att.doc_id ? `（已存入知识库文档 #${att.doc_id}）` : '';
+    sendPayload = `我上传了一份附件《${att.filename}》${docTag}。\n要求：${req}\n\n### 附件提取内容\n${(att.extracted_text || '').slice(0, 6500)}`;
+    store.pendingAttachment = null;
+  }
 
   if (!store.activeSessionId) {
-    const created = await api('/chat/sessions', { method: 'POST', body: { title: clean.slice(0, 26) } });
+    const created = await api('/chat/sessions', { method: 'POST', body: { title: (clean || att?.filename || '新对话').slice(0, 26) } });
     store.sessions.unshift(created.session);
     store.activeSessionId = created.session.id;
   }
 
   store.streaming = true;
-  store.messages.push({ role: 'user', content: clean });
-  const assistantMsg = { role: 'assistant', content: '', tool_trace: [], citations: [], actions: [] };
+  store.messages.push({ role: 'user', content: displayMsg });
+  const assistantMsg = { role: 'assistant', content: '', tool_trace: [], citations: [], actions: [], files: [] };
   store.messages.push(assistantMsg);
   hooks.renderAll();
   scrollToBottom();
@@ -162,7 +188,7 @@ export async function sendChatMessage(text, hooks) {
   try {
     await streamChatTurn(
       store.activeSessionId,
-      { content: clean, tier: store.tier },
+      { content: sendPayload, tier: store.tier },
       (ev) => {
         if (ev.type === 'session') {
           const s = store.sessions.find((x) => x.id === ev.session_id);

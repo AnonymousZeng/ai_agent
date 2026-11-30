@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 from app import artifacts, autonomous, evolution, market, memory, sandbox, search
 from app.channels import feishu
 from app.db import get_db
-from app.domains import health, invest, knowledge, profiles, study
+from app.domains import health, invest, knowledge, profiles, reminders, study
 
 
 @dataclass
@@ -538,6 +538,40 @@ async def _tool_generate_xlsx(uid: int, args: dict[str, Any], ctx: dict[str, Any
 async def _tool_list_files(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     files = await artifacts.list_files(uid, limit=20)
     return {"summary": f"共有 {len(files)} 份已生成的办公文件", "data": {"files": files}}
+
+
+async def _tool_create_reminder(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    item = await reminders.create_reminder(
+        uid=uid,
+        title=str(args.get("title") or "").strip(),
+        due_at=str(args.get("due_at") or "").strip(),
+        note=str(args.get("note") or "").strip(),
+        priority=str(args.get("priority") or "normal"),
+        notify_feishu=bool(args.get("notify_feishu", True)),
+    )
+    return {
+        "summary": f"已设提醒「{item['title']}」（{item['due_label']}）",
+        "data": item,
+        "undo_payload": {"kind": "delete_reminder", "reminder_id": item["id"]},
+    }
+
+
+async def _tool_list_reminders(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    status = str(args.get("status") or "pending")
+    items = await reminders.list_reminders(uid, status=status, limit=30)
+    return {"summary": f"共有 {len(items)} 条提醒/待办事项", "data": {"reminders": items}}
+
+
+async def _tool_complete_reminder(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    rid = int(args["reminder_id"])
+    done = bool(args.get("done", True))
+    item = await reminders.toggle_reminder_status(uid, rid, done=done)
+    if not item:
+        return {"summary": "未找到该提醒事项", "data": {"error": "提醒不存在"}}
+    return {
+        "summary": f"已将「{item['title']}」标记为{'已完成' if done else '待办'}",
+        "data": item,
+    }
 
 
 async def _tool_enable_tool_domains(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1085,6 +1119,52 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             handler=_tool_list_files,
         ),
         ToolSpec(
+            name="create_reminder",
+            description="创建一条一次性定时提醒或个人待办事项（例如“明天下午 3 点提醒我带果果打疫苗”、“周五前发周报”）。到期自动推送飞书与站内通知。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "提醒或待办内容"},
+                    "due_at": {
+                        "type": "string",
+                        "description": "可选到期时间，格式 YYYY-MM-DD HH:MM（如 2026-12-01 15:00）；不填则存为无截止时间待办",
+                    },
+                    "note": {"type": "string", "description": "补充说明或准备工作"},
+                    "priority": {"type": "string", "enum": ["low", "normal", "high"]},
+                    "notify_feishu": {"type": "boolean", "description": "到期时是否推送飞书（默认 true）"},
+                },
+                "required": ["title"],
+            },
+            risk_level="L1",
+            handler=_tool_create_reminder,
+        ),
+        ToolSpec(
+            name="list_reminders",
+            description="查看待办与一次性定时提醒列表（含已逾期和即将到期事项）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "status": {"type": "string", "enum": ["pending", "done", "all"]},
+                },
+            },
+            risk_level="L0",
+            handler=_tool_list_reminders,
+        ),
+        ToolSpec(
+            name="complete_reminder",
+            description="将指定提醒/待办事项标记为已完成（或重新打开）。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "reminder_id": {"type": "integer"},
+                    "done": {"type": "boolean"},
+                },
+                "required": ["reminder_id"],
+            },
+            risk_level="L0",
+            handler=_tool_complete_reminder,
+        ),
+        ToolSpec(
             name="enable_tool_domains",
             description="按需解锁更多专业领域工具组。如果当前可见工具缺少你需要的能力，调用此工具立即加载对应域：invest(股票行情/公告/持仓复盘)、health(睡眠/家人与小朋友健康疫苗体检)、study(学习目标/复习卡/抽考)、office(生成PPT/Word/Excel)、knowledge(笔记保存/网页抓取/文档删改)、proactive(每日晨报/信息雷达/发飞书)、evolution(记忆管理/技能列表/反思进化)。",
             parameters={
@@ -1115,6 +1195,7 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "run_python_analysis",
         "start_deep_research",
         "create_scheduled_job",
+        "create_reminder",
         "upsert_agent_skill",
         "enable_tool_domains",
     ),
@@ -1154,6 +1235,8 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "run_proactive_briefing",
         "add_watch_source",
         "send_feishu_notice",
+        "list_reminders",
+        "complete_reminder",
     ),
     "evolution": (
         "list_personal_memories",
@@ -1190,7 +1273,7 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "proactive": (
         "晨报", "简报", "雷达", "订阅", "rss", "追踪", "关注源", "推送", "发飞书", "飞书群",
-        "通知我", "巡检", "日报",
+        "通知我", "巡检", "日报", "提醒", "待办", "日程", "todo", "闹钟", "完成了", "已完成", "截止",
     ),
     "evolution": (
         "记忆", "忘了", "删记忆", "删除记忆", "技能", "sop", "进化", "反思", "错题", "规范",
@@ -1373,6 +1456,8 @@ async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
         await evolution.delete_skill(uid, int(undo["skill_id"]))
     elif kind == "delete_file":
         await artifacts.delete_file(uid, str(undo["file_id"]))
+    elif kind == "delete_reminder":
+        await reminders.delete_reminder(uid, int(undo["reminder_id"]))
     else:
         raise ValueError("该操作不支持自动撤销")
 

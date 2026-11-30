@@ -13,7 +13,8 @@ export const store = {
   mobilePane: 'chat', // chat | workspace
   sidebarOpen: false,
   // V2/V3/V4 数据
-  proactive: { tasks: [], watch_sources: [], scheduled_jobs: [], notifications: [], unread_count: 0 },
+  proactive: { tasks: [], watch_sources: [], scheduled_jobs: [], reminders: [], notifications: [], unread_count: 0 },
+  pendingAttachment: null,
   evolution: { skills: [], reflections: [], runs: [] },
   files: [],
   docs: [],

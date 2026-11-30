@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app import artifacts
+from app import artifacts, ingest
 from app.agent import run_agent_turn
 from app.auth import get_current_user
 from app.channels import feishu
@@ -165,17 +165,64 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
             text = ""
     elif msg_type == "post":
         text = _MENTION_RE.sub("", feishu.extract_feishu_post_text(raw_content)).strip()
+    elif msg_type in ("file", "image"):
+        try:
+            media_meta = json.loads(raw_content)
+        except ValueError:
+            media_meta = {}
+        file_key = media_meta.get("image_key") if msg_type == "image" else media_meta.get("file_key")
+        file_name = media_meta.get("file_name") or ("feishu_image.jpg" if msg_type == "image" else "feishu_attachment")
+        if not file_key or not message_id:
+            return {"ok": True}
+
+        async def _handle_feishu_media():
+            try:
+                asyncio.create_task(feishu.add_feishu_reaction(uid, message_id, "THINKING"))
+                raw_bytes, ctype = await feishu.download_feishu_message_resource(uid, message_id, file_key, resource_type=msg_type)
+                parsed = await ingest.parse_and_ingest_attachment(
+                    uid=uid,
+                    filename=file_name,
+                    raw_bytes=raw_bytes,
+                    llm_router=llm_router,
+                    mime_type=ctype,
+                    save_to_knowledge=True,
+                )
+                if not parsed.get("ok"):
+                    await _reply_text(parsed.get("message") or "附件暂无法解析。")
+                    return
+                sid, _created = await _resolve_feishu_session(uid, force_new=False)
+                doc_note = f"（已自动存入知识库文档 #{parsed['doc_id']}）" if parsed.get("doc_id") else ""
+                media_prompt = (
+                    f"我刚通过飞书发给你一份{'图片' if msg_type == 'image' else '文件'}《{parsed['filename']}》{doc_note}。\n"
+                    "请先提炼最核心的 3~5 条要点（含关键数字、日期、风险或异常项），再告诉我你可以帮我怎么进一步处理"
+                    "（例如存入健康档案、生成学习卡片、写进投资档案或整理成 PPT/Word/Excel）。\n\n"
+                    f"### 提取内容\n{parsed['extracted_text'][:7000]}"
+                )
+                final_reply = ""
+                async for ev in run_agent_turn(uid, uname, sid, media_prompt, llm_router, tier="strong", max_recent=6):
+                    if ev.get("type") == "done":
+                        final_reply = ev.get("content") or ""
+                if final_reply:
+                    await _reply_text(final_reply)
+            except Exception as exc:
+                logger.warning("Feishu media handling failed (%s): %s", file_name, exc)
+                try:
+                    await _reply_text(f"处理附件《{file_name}》时遇到问题：{str(exc)[:220]}")
+                except Exception:
+                    pass
+
+        asyncio.create_task(_handle_feishu_media())
+        return {"ok": True}
     else:
-        # 对图片、文件、语音等非文本消息给出友好说明，不再静默吞掉
-        type_label = {"image": "图片", "file": "文件", "audio": "语音", "media": "视频", "sticker": "表情包"}.get(
+        # 对语音/视频等暂未接入的媒体类型给出友好说明，不再静默吞掉
+        type_label = {"audio": "语音", "media": "视频", "sticker": "表情包"}.get(
             msg_type, f"「{msg_type or '未知类型'}」消息"
         )
         if msg_type != "sticker":
             async def _reply_unsupported():
                 try:
                     await _reply_text(
-                        f"已收到你发的{type_label}，不过我目前先支持**文字、富文本和网页链接**处理（图片/PDF/语音识别将在下一阶段接入）。\n\n"
-                        "你可以先用文字说明要点，或直接把文章链接发给我抓取入库。"
+                        f"已收到你发的{type_label}，目前支持**文字、富文本、网页链接、PDF/Word/Excel/PPT 文件以及图片**（图片需配置视觉模型）。"
                     )
                 except Exception as exc:
                     logger.warning("Feishu unsupported-type reply failed: %s", exc)

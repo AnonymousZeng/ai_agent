@@ -12,7 +12,7 @@ from typing import Any
 from app import evolution, market, memory, rag, search
 from app.channels import feishu
 from app.db import get_db
-from app.domains import health, invest, knowledge, profiles, study
+from app.domains import health, invest, knowledge, profiles, reminders, study
 from app.llm import ModelRouter
 
 logger = logging.getLogger("hejia.autonomous")
@@ -605,14 +605,15 @@ async def _execute_briefing(
     add_step("巡检信息雷达", f"扫描 {len(sources)} 个关注源，获取 {len(radar_items)} 条最新动态")
     await _update_task(task_id, progress_pct=35, steps=steps)
 
-    # 2. 巡检个人 4 大守望信号（健康/儿童档案/学习到期/投资复盘 + 持仓实时行情）
-    health_rep, upcoming_ev, due_cards, due_invest, active_theses, memories_txt = await asyncio.gather(
+    # 2. 巡检个人 5 大守望信号（待办提醒/健康/儿童档案/学习到期/投资复盘 + 持仓实时行情）
+    health_rep, upcoming_ev, due_cards, due_invest, active_theses, memories_txt, upcoming_rems = await asyncio.gather(
         health.health_analytics(uid, days=7),
         profiles.upcoming_health_events(uid, within_days=14),
         study.get_due_cards(uid, limit=5),
         invest.upcoming_invest_reviews(uid, within_days=7),
         invest.list_theses(uid),
         memory.format_memories_for_prompt(uid, max_items=15),
+        reminders.upcoming_reminders(uid, within_hours=72),
     )
 
     quote_lines: list[str] = []
@@ -665,6 +666,10 @@ async def _execute_briefing(
             )
         )
     invest_block = "\n".join(invest_parts) or "（暂无跟踪标的或临期投资复盘）"
+    reminder_block = "\n".join(
+        f"- [{'已逾期' if r.get('overdue') else r['due_label']}] {r['title']}" + (f"（{r['note'][:60]}）" if r.get("note") else "")
+        for r in upcoming_rems
+    ) or "（未来 72 小时无临期待办提醒）"
 
     if await llm_router.has_chat_model():
         briefing_md = await llm_router.complete_text(
@@ -675,7 +680,7 @@ async def _execute_briefing(
                         "你是用户的个人首席助理。请将提供的信息雷达与个人状态，合成一份 30 秒即可读完的中文「每日主动晨报」（Markdown 格式）。\n"
                         "结构清晰精炼：\n"
                         "1. **今日外部雷达精选**（若有内容，结合用户长期记忆挑最重要的 3~5 条，每条附一句话“为什么与你有关”和链接）；\n"
-                        "2. **健康与家人守望**（成人精力/睡眠提醒 + 小朋友临期体检/疫苗/复查提醒）；\n"
+                        "2. **待办日程与家人健康守望**（近期待办提醒 + 成人精力/睡眠提醒 + 小朋友临期体检/疫苗/复查提醒）；\n"
                         "3. **学习 1 分钟抽考**（若有到期卡片，直接挑 1 道亮出题目邀请作答）；\n"
                         "4. **投资复盘提醒**（若有临期标的或相关新闻，简明点出）；\n"
                         "5. **今日 1 条行动建议**。禁止编造未提供的事实。"
@@ -686,6 +691,7 @@ async def _execute_briefing(
                     "content": (
                         f"日期：{today_str}\n额外关注：{custom_focus or '无'}\n"
                         f"长期记忆：\n{memories_txt[:600]}\n\n"
+                        f"待办与定时提醒（72小时内）：\n{reminder_block}\n\n"
                         f"信息雷达素材：\n{radar_block}\n\n"
                         f"个人健康：{health_block}\n\n"
                         f"家人/小朋友临期健康事件：\n{child_block}\n\n"
@@ -701,6 +707,7 @@ async def _execute_briefing(
     else:
         briefing_md = (
             f"### 每日晨报 · {today_str}\n\n"
+            f"**待办与提醒**\n{reminder_block}\n\n"
             f"**健康状态**\n{health_block}\n\n"
             f"**家人与小朋友健康提醒**\n{child_block}\n\n"
             f"**到期学习抽考**\n{study_block}\n\n"
@@ -877,10 +884,11 @@ async def run_due_scheduled_jobs(llm_router: ModelRouter, now_ts: int | None = N
 
 
 async def proactive_heartbeat_loop(llm_router: ModelRouter, stop_event: asyncio.Event) -> None:
-    """常驻主动心跳协程：每 30 秒检查一次定时任务。"""
+    """常驻主动心跳协程：每 30 秒检查一次定时任务与到期一次性提醒。"""
     while not stop_event.is_set():
         try:
             await run_due_scheduled_jobs(llm_router)
+            await reminders.fire_due_reminders()
         except Exception:
             logger.exception("proactive heartbeat loop tick failed")
         try:

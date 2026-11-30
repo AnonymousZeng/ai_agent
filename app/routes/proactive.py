@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app import autonomous
 from app.auth import get_current_user
+from app.domains import reminders
 from app.llm import llm_router
 
 router = APIRouter(prefix="/api/proactive", tags=["proactive"])
@@ -39,16 +40,30 @@ class ToggleJobPayload(BaseModel):
     enabled: bool
 
 
+class ReminderPayload(BaseModel):
+    title: str = Field(min_length=1, max_length=140)
+    due_at: str = Field(default="", max_length=40)
+    note: str = Field(default="", max_length=800)
+    priority: str = Field(default="normal")
+    notify_feishu: bool = True
+
+
+class ToggleReminderPayload(BaseModel):
+    done: bool = True
+
+
 @router.get("/overview")
 async def proactive_overview(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     tasks = await autonomous.list_tasks(user["id"], limit=20)
     sources = await autonomous.list_watch_sources(user["id"])
     jobs = await autonomous.list_scheduled_jobs(user["id"])
     notifs, unread = await autonomous.list_notifications(user["id"], limit=30)
+    rem_list = await reminders.list_reminders(user["id"], status="all", limit=30)
     return {
         "tasks": tasks,
         "watch_sources": sources,
         "scheduled_jobs": jobs,
+        "reminders": rem_list,
         "notifications": notifs,
         "unread_count": unread,
     }
@@ -141,4 +156,42 @@ async def mark_read_route(
     user: dict[str, Any] = Depends(get_current_user),
 ) -> dict[str, Any]:
     await autonomous.mark_notifications_read(user["id"], notification_id)
+    return {"ok": True}
+
+
+@router.post("/reminders")
+async def create_reminder_route(
+    payload: ReminderPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        item = await reminders.create_reminder(
+            uid=user["id"],
+            title=payload.title,
+            due_at=payload.due_at,
+            note=payload.note,
+            priority=payload.priority,
+            notify_feishu=payload.notify_feishu,
+        )
+        return {"reminder": item}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/reminders/{reminder_id}/toggle")
+async def toggle_reminder_route(
+    reminder_id: int,
+    payload: ToggleReminderPayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    item = await reminders.toggle_reminder_status(user["id"], reminder_id, done=payload.done)
+    if not item:
+        raise HTTPException(status_code=404, detail="提醒事项不存在")
+    return {"reminder": item}
+
+
+@router.delete("/reminders/{reminder_id}")
+async def delete_reminder_route(reminder_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not await reminders.delete_reminder(user["id"], reminder_id):
+        raise HTTPException(status_code=404, detail="提醒事项不存在")
     return {"ok": True}

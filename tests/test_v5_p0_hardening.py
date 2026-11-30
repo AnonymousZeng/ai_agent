@@ -15,7 +15,7 @@ from app.channels import feishu
 from app.db import get_db
 from app.llm import ModelRouter
 from app.main import app
-from app.tools import openai_tool_schemas, select_domains_for_text
+from app.tools import TOOL_DOMAINS, openai_tool_schemas, select_domains_for_text
 
 
 @pytest.fixture
@@ -120,7 +120,7 @@ async def test_enable_tool_domains_mid_turn_and_files_persisted(authed_client: h
     # 故意发不含 office 关键词的泛化请求，验证运行时动态解锁
     async for ev in run_agent_turn(1, "友根", sid, "帮我整理一下刚才的数据", router):
         events.append(ev)
-    assert router.seen_tool_counts[0] == 8  # 初始仅挂载 core 8 个工具
+    assert router.seen_tool_counts[0] == len(TOOL_DOMAINS["core"])  # 初始仅挂载 core 工具
     assert router.seen_tool_counts[1] > router.seen_tool_counts[0]  # 解锁 office 后工具增加
     done = [e for e in events if e["type"] == "done"][-1]
     assert len(done["files"]) == 1

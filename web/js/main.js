@@ -15,6 +15,7 @@ import {
   openNewMemoryModal,
   openNewNoteModal,
   openNewProfileModal,
+  openNewReminderModal,
   openNewSkillModal,
   openNewThesisModal,
   openNewWatchModal,
@@ -247,6 +248,48 @@ function bindChatEvents() {
       document.getElementById('sidebar')?.classList.toggle('open', store.sidebarOpen);
     };
   }
+  const attachBtn = document.getElementById('chatAttachBtn');
+  const fileInput = document.getElementById('chatFileInput');
+  if (attachBtn && fileInput) {
+    attachBtn.onclick = () => fileInput.click();
+    fileInput.onchange = async () => {
+      const f = fileInput.files?.[0];
+      fileInput.value = '';
+      if (!f) return;
+      attachBtn.disabled = true;
+      toast(`正在解析《${f.name}》…`);
+      try {
+        const fd = new FormData();
+        fd.append('file', f);
+        const resp = await fetch('/api/chat/upload', { method: 'POST', body: fd, credentials: 'same-origin' });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) throw new Error(data.detail || `上传失败 (${resp.status})`);
+        const att = data.attachment;
+        if (!att?.ok) {
+          toast(att?.message || '暂无法解析该附件');
+          if (att?.needs_vision_setup) {
+            openModal('需要配置视觉多模态模型', `<div class="card"><p>${esc(att.message)}</p></div>`);
+          }
+          return;
+        }
+        store.pendingAttachment = att;
+        await refreshWorkspace();
+        toast(`已解析《${att.filename}》（${att.char_count} 字），可直接发送给助手处理`);
+        renderAll();
+      } catch (err) {
+        toast(err.message);
+      } finally {
+        attachBtn.disabled = false;
+      }
+    };
+  }
+  const clearAttBtn = document.getElementById('clearAttachmentBtn');
+  if (clearAttBtn) {
+    clearAttBtn.onclick = () => {
+      store.pendingAttachment = null;
+      renderChatOnly();
+    };
+  }
 }
 
 function bindWorkspaceForms() {
@@ -414,6 +457,20 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (target.id === 'openDeepResearch') { openDeepResearchModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openNewReminder') { openNewReminderModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.dataset.toggleRem) {
+    await api(`/proactive/reminders/${target.dataset.toggleRem}/toggle`, { method: 'PUT', body: { done: target.dataset.done === '1' } });
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
+  if (target.dataset.delRem) { await api(`/proactive/reminders/${target.dataset.delRem}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.id === 'enableWeeklyEvolution') {
+    await api('/proactive/jobs', {
+      method: 'POST',
+      body: { name: '每周日深夜自动自我进化', job_type: 'self_evolution', cron_expr: '0 23 * * 0', prompt: '每周定期巩固记忆、提炼技能与审计能力缺口', notify_feishu: false },
+    });
+    toast('已开启每周日 23:00 自动自我进化整理');
+    await refreshWorkspace(); renderAll(); return;
+  }
   if (target.id === 'openNewJob') { openNewJobModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
   if (target.id === 'openNewWatch') { openNewWatchModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
   if (target.dataset.viewTask) {

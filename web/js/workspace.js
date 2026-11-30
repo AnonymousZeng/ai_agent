@@ -105,12 +105,18 @@ function renderFilesPane() {
 function renderEvolutionPane() {
   const ev = store.evolution || { skills: [], reflections: [], runs: [] };
   const activeRefs = (ev.reflections || []).filter((r) => r.status === 'active');
+  const hasAutoEvoJob = (store.proactive?.scheduled_jobs || []).some((j) => j.job_type === 'self_evolution' && j.enabled);
   return `
     <div class="row">
       <h3>自我进化引擎</h3>
       <button type="button" class="btn sm primary" id="runEvolutionNow">🧬 立即自我整理</button>
     </div>
-    <p class="sub">智能体从你的纠正、撤销和工具异常中自动沉淀 SOP 技能与错题教训，也可每晚定时自我整理并审计能力缺口。</p>
+    <p class="sub">智能体从你的纠正、撤销和工具异常中自动沉淀 SOP 技能与错题教训，也可定期自动自我整理并审计能力缺口。</p>
+    ${
+      hasAutoEvoJob
+        ? '<div class="insight-pill">✅ 已开启定期自动自我进化整理（每周日深夜后台静默巩固记忆与技能）。</div>'
+        : '<div class="card row"><span class="sub">尚未开启定期自动进化整理</span><button type="button" class="btn sm" id="enableWeeklyEvolution">⏰ 开启每周自动进化</button></div>'
+    }
 
     <div class="grid2">
       <div class="stat-box"><div class="sub">已掌握技能 SOP</div><div class="stat-val">${ev.skills.length}</div></div>
@@ -190,8 +196,10 @@ function renderEvolutionPane() {
 
 /* ==================== 1. 主动智能引擎面板 ==================== */
 function renderProactivePane() {
-  const p = store.proactive || { tasks: [], watch_sources: [], scheduled_jobs: [], notifications: [], unread_count: 0 };
+  const p = store.proactive || { tasks: [], watch_sources: [], scheduled_jobs: [], reminders: [], notifications: [], unread_count: 0 };
   const feishuOn = store.feishuConfig?.enabled && store.feishuConfig?.webhook_url;
+  const rems = p.reminders || [];
+  const pendingRems = rems.filter((r) => r.status === 'pending');
 
   return `
     <div class="row">
@@ -201,6 +209,35 @@ function renderProactivePane() {
     <div class="grid2">
       <button type="button" class="btn primary" id="runBriefingNow">⚡ 立即生成晨报</button>
       <button type="button" class="btn" id="openDeepResearch">🔬 派发深度调研</button>
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">待办与一次性提醒（待办 ${pendingRems.length}）</strong>
+        <button type="button" class="btn sm" id="openNewReminder">＋ 设提醒</button>
+      </div>
+      ${
+        rems.length
+          ? rems
+              .slice(0, 8)
+              .map((r) => {
+                const isDone = r.status === 'done';
+                const badgeCls = r.overdue ? 'err' : r.priority === 'high' ? 'warn' : '';
+                return `<div class="card" style="${isDone ? 'opacity:0.6' : ''}">
+                  <div class="row">
+                    <span class="card-title" style="${isDone ? 'text-decoration:line-through' : ''}">${esc(r.title)}</span>
+                    <span class="badge ${badgeCls}">${isDone ? '已完成' : r.overdue ? '已逾期' : esc(r.due_label)}</span>
+                  </div>
+                  ${r.note ? `<div class="sub" style="font-size:12px;margin-top:4px">${esc(r.note)}</div>` : ''}
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-toggle-rem="${r.id}" data-done="${isDone ? 0 : 1}">${isDone ? '重新打开' : '✓ 完成'}</button>
+                    <button type="button" class="btn sm danger" data-del-rem="${r.id}">删</button>
+                  </div>
+                </div>`;
+              })
+              .join('')
+          : '<div class="card sub">暂无待办提醒。直接对助手说“明天下午 3 点提醒我带果果复查”，到期自动推飞书。</div>'
+      }
     </div>
 
     <div class="stack">
@@ -1314,6 +1351,59 @@ export function openNewSkillModal(skill = null, onDone) {
       });
       closeModal();
       toast('个人技能 SOP 已保存');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewReminderModal(onDone) {
+  const d = new Date(Date.now() + 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, '0');
+  const defVal = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  openModal(
+    '新建一次性提醒 / 待办',
+    `<form id="remForm" class="stack">
+      <label>提醒内容</label>
+      <input id="remTitle" required maxlength="140" placeholder="例如：带果果打 8 月龄麻腮风疫苗 / 给客户发方案" />
+      <div class="grid2">
+        <div>
+          <label>到期时间（留空则存为待办）</label>
+          <input id="remDue" value="${defVal}" placeholder="YYYY-MM-DD HH:MM" />
+        </div>
+        <div>
+          <label>优先级</label>
+          <select id="remPrio">
+            <option value="normal">普通</option>
+            <option value="high">高优先</option>
+            <option value="low">低优先</option>
+          </select>
+        </div>
+      </div>
+      <label>备注（可选）</label>
+      <textarea id="remNote" placeholder="例如：带上接种本与医保卡"></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="remFeishu" type="checkbox" checked style="width:16px;height:16px" /> 到期自动推送飞书提醒
+      </label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存提醒</button></div>
+    </form>`
+  );
+  document.getElementById('remForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/proactive/reminders', {
+        method: 'POST',
+        body: {
+          title: document.getElementById('remTitle').value,
+          due_at: document.getElementById('remDue').value.trim(),
+          priority: document.getElementById('remPrio').value,
+          note: document.getElementById('remNote').value,
+          notify_feishu: document.getElementById('remFeishu').checked,
+        },
+      });
+      closeModal();
+      toast('提醒已创建');
       await onDone();
     } catch (err) {
       toast(err.message);

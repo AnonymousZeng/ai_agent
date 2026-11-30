@@ -1,6 +1,7 @@
 """多模型异步路由器（strong / fast / vision / embedding），支持流式 SSE 与原生 Tool Calling。"""
 from __future__ import annotations
 
+import base64
 from contextvars import ContextVar
 import json
 import re
@@ -80,6 +81,62 @@ class ModelRouter:
 
     async def has_chat_model(self) -> bool:
         return (await self.resolve("strong")) is not None
+
+    async def has_vision_model(self) -> bool:
+        profiles = await self.load_profiles()
+        return "vision" in profiles
+
+    async def analyze_image(
+        self,
+        image_bytes: bytes,
+        mime_type: str = "image/jpeg",
+        prompt: str = "请精准识别图片中的全部文字、表格、关键指标、日期和结论，结构化整理为清晰的中文内容。",
+        timeout: float = 50.0,
+        uid: int | None = None,
+    ) -> str:
+        """调用已配置的视觉多模态模型（vision 档位）解析图片内容（如化验单、体检报告、通知截图）。"""
+        profiles = await self.load_profiles()
+        profile = profiles.get("vision")
+        if not profile:
+            raise LLMError("尚未配置视觉多模态（vision）模型档位", 400)
+        b64 = base64.b64encode(image_bytes).decode("ascii")
+        safe_mime = mime_type if mime_type.startswith("image/") else "image/jpeg"
+        payload = {
+            "model": profile["model"],
+            "temperature": 0.2,
+            "stream": False,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{safe_mime};base64,{b64}"}},
+                    ],
+                }
+            ],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.post(
+                    self._endpoint(profile, "/chat/completions"),
+                    headers=self._headers(profile),
+                    json=payload,
+                )
+            if resp.status_code >= 400:
+                detail = resp.text[:240].strip()
+                raise LLMError(f"视觉模型返回 HTTP {resp.status_code}：{detail}", 502)
+            data = resp.json()
+            await self._record_usage(uid, "vision", profile["model"], data.get("usage"), tool_count=0)
+            content = data["choices"][0]["message"].get("content") or ""
+            if not isinstance(content, str) or not content.strip():
+                raise LLMError("视觉模型未返回有效识别内容", 502)
+            return content.strip()
+        except LLMError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise LLMError("视觉识别超时，请稍后重试", 504) from exc
+        except Exception as exc:
+            raise LLMError(f"视觉模型调用失败：{exc}", 502) from exc
 
     def _headers(self, profile: dict[str, Any]) -> dict[str, str]:
         headers = {"Content-Type": "application/json"}

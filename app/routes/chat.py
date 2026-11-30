@@ -5,10 +5,11 @@ import json
 import time
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app import ingest
 from app.agent import run_agent_turn
 from app.auth import check_rate_limit, get_current_user
 from app.db import get_db
@@ -114,6 +115,32 @@ async def get_session_messages(
         item["files"] = json.loads(item.get("files") or "[]")
         messages.append(item)
     return {"session": dict(session), "messages": messages}
+
+
+@router.post("/upload")
+async def upload_chat_attachment(
+    file: UploadFile = File(...),
+    hint: str = Form(default=""),
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """上传 PDF / Word / Excel / PPT / 文本或图片，自动解析文本/识图并沉淀到知识库。"""
+    check_rate_limit("chat_upload", str(user["id"]), 30, 3600)
+    raw = await file.read(ingest.MAX_UPLOAD_BYTES + 1)
+    if len(raw) > ingest.MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="单个附件不能超过 15 MB")
+    try:
+        res = await ingest.parse_and_ingest_attachment(
+            uid=user["id"],
+            filename=file.filename or "attachment",
+            raw_bytes=raw,
+            llm_router=llm_router,
+            mime_type=file.content_type or "",
+            user_hint=hint,
+            save_to_knowledge=True,
+        )
+        return {"attachment": res}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/sessions/{session_id}/stream")

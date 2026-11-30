@@ -432,6 +432,21 @@ CREATE TABLE IF NOT EXISTS token_usage (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_token_usage_uid_created ON token_usage(uid, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS reminders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    due_at INTEGER NOT NULL DEFAULT 0,
+    priority TEXT NOT NULL DEFAULT 'normal',
+    status TEXT NOT NULL DEFAULT 'pending',
+    notify_feishu INTEGER NOT NULL DEFAULT 1,
+    notified_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_reminders_uid_due ON reminders(uid, status, due_at ASC);
 """
 
 

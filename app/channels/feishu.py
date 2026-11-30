@@ -323,6 +323,31 @@ def extract_feishu_post_text(content_json: str) -> str:
     return "\n".join(p for p in parts if p).strip()
 
 
+async def download_feishu_message_resource(
+    uid: int,
+    message_id: str,
+    file_key: str,
+    resource_type: str = "file",
+) -> tuple[bytes, str]:
+    """从飞书下载用户在对话中发送的图片或文件附件（需应用具备 im:resource 权限）。"""
+    cfg = await get_feishu_config(uid, include_secrets=True)
+    if not cfg.get("app_id") or not cfg.get("app_secret"):
+        raise RuntimeError("未配置飞书自建应用 App ID / App Secret")
+    token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
+    r_type = "image" if resource_type == "image" else "file"
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        resp = await client.get(
+            f"{FEISHU_API}/im/v1/messages/{message_id}/resources/{file_key}",
+            params={"type": r_type},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        if resp.status_code >= 400:
+            err_txt = resp.text[:200]
+            raise RuntimeError(f"飞书附件下载失败（HTTP {resp.status_code}，请确认应用已开通读取消息资源权限）：{err_txt}")
+        ctype = resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip()
+        return resp.content, ctype
+
+
 async def reply_feishu_file(uid: int, message_id: str, file_path: str, filename: str, file_type: str = "stream") -> bool:
     """上传生成的 PPT/Word/Excel 文件到飞书，并直接作为文件附件回复到用户对话窗口。"""
     cfg = await get_feishu_config(uid, include_secrets=True)
