@@ -20,6 +20,7 @@ from app.auth import get_current_user
 from app.channels import feishu
 from app.db import get_db
 from app.llm import llm_router
+from app.tools import cancel_action, confirm_action, undo_action
 
 router = APIRouter(prefix="/api/channels", tags=["channels"])
 logger = logging.getLogger("hejia.feishu")
@@ -109,9 +110,95 @@ async def test_feishu_route(user: dict[str, Any] = Depends(get_current_user)) ->
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
+async def _handle_feishu_card_action(
+    uid: int,
+    action_val: dict[str, Any],
+    is_v2: bool,
+) -> dict[str, Any]:
+    """处理飞书交互卡片按钮点击（L2 确认/取消 与 L1 撤销），原地刷新卡片并返回原生 Toast 提示。"""
+    op = str(action_val.get("op") or "").strip()
+    action_id = str(action_val.get("action_id") or "").strip()
+    raw_msg_id = action_val.get("msg_id")
+    chat_msg_id = int(raw_msg_id) if raw_msg_id is not None and str(raw_msg_id).isdigit() else None
+
+    toast_type = "success"
+    toast_msg = "操作已更新"
+    if not action_id or op not in ("confirm", "cancel", "undo"):
+        toast_type = "error"
+        toast_msg = "无效的卡片操作参数"
+    else:
+        try:
+            if op == "confirm":
+                res = await confirm_action(uid, action_id, llm_router)
+                toast_msg = f"已确认执行：{res.get('summary') or ''}"[:120]
+            elif op == "cancel":
+                await cancel_action(uid, action_id)
+                toast_type = "info"
+                toast_msg = "已取消该高风险操作"
+            elif op == "undo":
+                res = await undo_action(uid, action_id)
+                toast_msg = str(res.get("summary") or "已撤销")[:120]
+        except Exception as exc:
+            toast_type = "error"
+            toast_msg = f"操作未完成：{exc}"[:120]
+
+    # 尽量加载原始对话消息与该消息下所有动作的最新状态，保持卡片正文完整不丢失
+    card_body = toast_msg
+    refreshed_actions: list[dict[str, Any]] = []
+    async with get_db() as db:
+        if chat_msg_id is not None:
+            cur = await db.execute(
+                "SELECT content, actions FROM chat_messages WHERE id = ? AND uid = ?",
+                (chat_msg_id, uid),
+            )
+            msg_row = await cur.fetchone()
+            if msg_row:
+                card_body = msg_row["content"] or card_body
+                acts = json.loads(msg_row["actions"] or "[]")
+                act_ids = [a.get("id") for a in acts if a.get("id")]
+                status_map: dict[str, dict[str, Any]] = {}
+                if act_ids:
+                    placeholders = ",".join("?" for _ in act_ids)
+                    cur2 = await db.execute(
+                        f"SELECT id, status, summary FROM pending_actions WHERE uid = ? AND id IN ({placeholders})",
+                        (uid, *act_ids),
+                    )
+                    status_map = {r["id"]: dict(r) for r in await cur2.fetchall()}
+                for a in acts:
+                    aid = a.get("id")
+                    if aid in status_map:
+                        a["status"] = status_map[aid]["status"]
+                        a["summary"] = status_map[aid]["summary"]
+                    refreshed_actions.append(a)
+        elif action_id:
+            cur3 = await db.execute(
+                "SELECT id, tool_name, risk_level, status, summary FROM pending_actions WHERE id = ? AND uid = ?",
+                (action_id, uid),
+            )
+            p_row = await cur3.fetchone()
+            if p_row:
+                refreshed_actions = [dict(p_row)]
+
+    updated_card = feishu.build_feishu_card(
+        "合家 AI",
+        card_body,
+        color="green",
+        footer="合家 AI · 飞书双向助理",
+        actions=refreshed_actions,
+        chat_msg_id=chat_msg_id,
+    )
+    if is_v2:
+        return {
+            "toast": {"type": toast_type, "content": toast_msg},
+            "card": {"type": "raw", "data": updated_card},
+        }
+    return updated_card
+
+
+@router.post("/feishu/card")
 @router.post("/feishu/webhook")
 async def feishu_event_callback(request: Request) -> dict[str, Any]:
-    """飞书自建应用事件订阅回调入口（支持 URL 校验与双向消息触发 Agent）。"""
+    """飞书自建应用统一回调入口：支持 URL 校验、双向消息对话及 L1/L2 交互卡片回调（v2.0 与 v1.0）。"""
     body = await request.json()
     if body.get("type") == "url_verification" and body.get("challenge"):
         return {"challenge": body["challenge"]}
@@ -119,7 +206,9 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
     header = body.get("header") or {}
     event_type = header.get("event_type", "")
     token = header.get("token") or body.get("token") or ""
-    if event_type != "im.message.receive_v1":
+    is_v2_card = event_type == "card.action.trigger"
+    is_v1_card = (not event_type) and isinstance(body.get("action"), dict)
+    if not (event_type == "im.message.receive_v1" or is_v2_card or is_v1_card):
         return {"ok": True}
 
     async with get_db() as db:
@@ -135,6 +224,24 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
         logger.warning("Feishu webhook 403: verification_token_set=%s", bool(expected_token))
         raise HTTPException(status_code=403, detail="Feishu verification token mismatch")
 
+    if is_v2_card:
+        val = ((body.get("event") or {}).get("action") or {}).get("value") or {}
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                val = {}
+        return await _handle_feishu_card_action(uid, val if isinstance(val, dict) else {}, is_v2=True)
+
+    if is_v1_card:
+        val = (body.get("action") or {}).get("value") or {}
+        if isinstance(val, str):
+            try:
+                val = json.loads(val)
+            except ValueError:
+                val = {}
+        return await _handle_feishu_card_action(uid, val if isinstance(val, dict) else {}, is_v2=False)
+
     msg = (body.get("event") or {}).get("message") or {}
     message_id = msg.get("message_id", "")
     dedup_key = header.get("event_id") or message_id
@@ -146,11 +253,17 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
     msg_type = msg.get("message_type") or ""
     raw_content = msg.get("content") or "{}"
 
-    async def _reply_text(reply_body: str) -> None:
+    async def _reply_text(
+        reply_body: str,
+        actions: list[dict[str, Any]] | None = None,
+        chat_msg_id: int | None = None,
+    ) -> None:
         replied = False
         if message_id:
             try:
-                replied = await feishu.reply_feishu_message(uid, message_id, reply_body)
+                replied = await feishu.reply_feishu_message(
+                    uid, message_id, reply_body, actions=actions, chat_msg_id=chat_msg_id
+                )
             except Exception as exc:
                 logger.error("Feishu reply_feishu_message failed: %s", exc)
                 replied = False
@@ -199,11 +312,15 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
                     f"### 提取内容\n{parsed['extracted_text'][:7000]}"
                 )
                 final_reply = ""
+                turn_actions: list[dict[str, Any]] = []
+                chat_msg_id: int | None = None
                 async for ev in run_agent_turn(uid, uname, sid, media_prompt, llm_router, tier="strong", max_recent=6):
                     if ev.get("type") == "done":
                         final_reply = ev.get("content") or ""
+                        turn_actions = ev.get("actions") or []
+                        chat_msg_id = ev.get("message_id")
                 if final_reply:
-                    await _reply_text(final_reply)
+                    await _reply_text(final_reply, actions=turn_actions, chat_msg_id=chat_msg_id)
             except Exception as exc:
                 logger.warning("Feishu media handling failed (%s): %s", file_name, exc)
                 try:
@@ -248,12 +365,16 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
             sid, _created = await _resolve_feishu_session(uid, force_new=False)
             final_reply = ""
             created_files: list[dict[str, Any]] = []
+            turn_actions: list[dict[str, Any]] = []
+            chat_msg_id: int | None = None
             async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong", max_recent=8):
                 if ev.get("type") == "done":
                     final_reply = ev.get("content") or ""
                     created_files = ev.get("files") or []
+                    turn_actions = ev.get("actions") or []
+                    chat_msg_id = ev.get("message_id")
             if final_reply:
-                await _reply_text(final_reply)
+                await _reply_text(final_reply, actions=turn_actions, chat_msg_id=chat_msg_id)
             # 若本轮生成了 PPT / Word / Excel 文件，直接上传并作为文件附件发到飞书聊天窗口
             if created_files and message_id:
                 for f_item in created_files[:3]:

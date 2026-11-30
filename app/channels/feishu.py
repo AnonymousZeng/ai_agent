@@ -184,19 +184,99 @@ def format_markdown_for_feishu(markdown_body: str) -> str:
     return text
 
 
-def build_feishu_card(title: str, markdown_body: str, color: str = "green", footer: str = "合家 AI · 主动智能助手") -> dict[str, Any]:
+def _build_action_elements(
+    actions: list[dict[str, Any]] | None,
+    chat_msg_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """为飞书交互卡片生成 L2 确认/取消 与 L1 撤销按钮及最新状态回显。"""
+    if not actions:
+        return []
+    elements: list[dict[str, Any]] = []
+    status_lines: list[str] = []
+    buttons: list[dict[str, Any]] = []
+
+    for a in actions[:4]:
+        aid = str(a.get("id") or "").strip()
+        risk = a.get("risk_level") or ""
+        status = a.get("status") or ""
+        summary = str(a.get("summary") or "").strip()
+        if not aid:
+            continue
+
+        base_val: dict[str, Any] = {"action_id": aid}
+        if chat_msg_id is not None:
+            base_val["msg_id"] = int(chat_msg_id)
+
+        if risk == "L2" and status == "pending":
+            status_lines.append(f"⚠️ **待你确认**：{summary}")
+            buttons.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "✅ 确认执行"},
+                    "type": "primary",
+                    "value": {**base_val, "op": "confirm"},
+                }
+            )
+            buttons.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": "取消"},
+                    "type": "default",
+                    "value": {**base_val, "op": "cancel"},
+                }
+            )
+        elif risk == "L1" and status == "applied":
+            label_s = summary[:16] + ("…" if len(summary) > 16 else "")
+            status_lines.append(f"📝 **已自动执行**：{summary}")
+            buttons.append(
+                {
+                    "tag": "button",
+                    "text": {"tag": "plain_text", "content": f"↩ 撤销：{label_s}"},
+                    "type": "default",
+                    "value": {**base_val, "op": "undo"},
+                }
+            )
+        elif status == "confirmed":
+            status_lines.append(f"✅ **已确认执行**：{summary}")
+        elif status == "undone":
+            status_lines.append(f"↩️ **已撤销**：{summary}")
+        elif status == "cancelled":
+            status_lines.append(f"🚫 **已取消**：{summary}")
+
+    if status_lines:
+        elements.append({"tag": "hr"})
+        elements.append({"tag": "markdown", "content": "\n".join(status_lines)})
+    if buttons:
+        elements.append({"tag": "action", "actions": buttons})
+    return elements
+
+
+def build_feishu_card(
+    title: str,
+    markdown_body: str,
+    color: str = "green",
+    footer: str = "合家 AI · 主动智能助手",
+    actions: list[dict[str, Any]] | None = None,
+    chat_msg_id: int | None = None,
+) -> dict[str, Any]:
     formatted = format_markdown_for_feishu(markdown_body)
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": formatted[:3800]},
+    ]
+    elements.extend(_build_action_elements(actions, chat_msg_id=chat_msg_id))
+    elements.extend(
+        [
+            {"tag": "hr"},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]},
+        ]
+    )
     return {
         "config": {"wide_screen_mode": True},
         "header": {
             "title": {"tag": "plain_text", "content": title[:100]},
             "template": color if color in ("green", "blue", "orange", "red", "wathet", "turquoise") else "green",
         },
-        "elements": [
-            {"tag": "markdown", "content": formatted[:3800]},
-            {"tag": "hr"},
-            {"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]},
-        ],
+        "elements": elements,
     }
 
 
@@ -244,13 +324,26 @@ async def _get_tenant_access_token(app_id: str, app_secret: str) -> str:
     return data["tenant_access_token"]
 
 
-async def reply_feishu_message(uid: int, message_id: str, text: str) -> bool:
-    """使用飞书自建应用 API 回复单聊/群聊消息（支持交互式 Markdown 卡片）。"""
+async def reply_feishu_message(
+    uid: int,
+    message_id: str,
+    text: str,
+    actions: list[dict[str, Any]] | None = None,
+    chat_msg_id: int | None = None,
+) -> bool:
+    """使用飞书自建应用 API 回复单聊/群聊消息（支持交互式 Markdown 卡片与 L1/L2 快捷按钮）。"""
     cfg = await get_feishu_config(uid, include_secrets=True)
     if not cfg.get("app_id") or not cfg.get("app_secret"):
         return False
     token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
-    card = build_feishu_card("合家 AI", text, color="green", footer="合家 AI · 飞书双向助理")
+    card = build_feishu_card(
+        "合家 AI",
+        text,
+        color="green",
+        footer="合家 AI · 飞书双向助理",
+        actions=actions,
+        chat_msg_id=chat_msg_id,
+    )
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(
             f"{FEISHU_API}/im/v1/messages/{message_id}/reply",

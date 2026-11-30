@@ -737,8 +737,8 @@ function renderSettingsPane() {
       <label>签名校验 Secret（可选${f.has_webhook_secret ? ' · 已保存' : ''}）</label>
       <input name="webhook_secret" type="password" placeholder="${f.has_webhook_secret ? '留空保留原密钥' : '如果群机器人开启了签名校验则填写'}" />
       <details>
-        <summary class="sub">进阶：飞书自建应用双向对话配置（可选）</summary>
-        <p class="sub" style="margin-top:6px">事件回调地址：<code>${esc(location.origin)}/api/channels/feishu/webhook</code></p>
+        <summary class="sub">进阶：飞书自建应用双向对话与卡片按钮配置（可选）</summary>
+        <p class="sub" style="margin-top:6px">事件与卡片回传共用地址：<code>${esc(location.origin)}/api/channels/feishu/webhook</code>（订阅 <code>im.message.receive_v1</code> 及回调 <code>card.action.trigger</code> 即可在飞书直接点 L2 确认 / L1 撤销）</p>
         <label>App ID</label>
         <input name="app_id" value="${esc(f.app_id || '')}" placeholder="cli_..." />
         <label>App Secret${f.has_app_secret ? '（已保存）' : ''}</label>
