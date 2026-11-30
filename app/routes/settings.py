@@ -1,6 +1,7 @@
 """多模型分层路由配置与连通性测试路由。"""
 from __future__ import annotations
 
+import datetime as dt
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -168,3 +169,43 @@ async def test_model_tier(
         return await llm_router.test_tier(tier)
     except LLMError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+
+@router.get("/usage")
+async def get_usage_stats(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    """查询今日、近 7 天及累计 Token 消耗、前缀缓存命中率与动态工具路由均值。"""
+    now = int(time.time())
+    today_start = int(dt.datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    week_start = now - 7 * 86400
+
+    async def _agg(since_ts: int) -> dict[str, Any]:
+        async with get_db() as db:
+            cur = await db.execute(
+                """
+                SELECT COUNT(*) AS calls,
+                       COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                       COALESCE(SUM(completion_tokens), 0) AS completion_tokens,
+                       COALESCE(SUM(cache_hit_tokens), 0) AS cache_hit_tokens,
+                       COALESCE(AVG(CASE WHEN tool_count > 0 THEN tool_count END), 0) AS avg_tools
+                FROM token_usage
+                WHERE (uid = ? OR uid IS NULL) AND created_at >= ?
+                """,
+                (user["id"], since_ts),
+            )
+            r = dict(await cur.fetchone())
+        pt = int(r["prompt_tokens"] or 0)
+        hits = int(r["cache_hit_tokens"] or 0)
+        return {
+            "calls": int(r["calls"] or 0),
+            "prompt_tokens": pt,
+            "completion_tokens": int(r["completion_tokens"] or 0),
+            "cache_hit_tokens": hits,
+            "cache_hit_rate": round((hits / pt) * 100, 1) if pt > 0 else 0.0,
+            "avg_tools": round(float(r["avg_tools"] or 0), 1),
+        }
+
+    return {
+        "today": await _agg(today_start),
+        "last_7d": await _agg(week_start),
+        "total": await _agg(0),
+    }

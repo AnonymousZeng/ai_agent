@@ -32,4 +32,5 @@ export const store = {
   modelSettings: null,
   searchSettings: null,
   feishuConfig: null,
+  usageStats: null,
 };

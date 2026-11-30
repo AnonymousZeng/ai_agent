@@ -11,8 +11,8 @@ from typing import Any, AsyncIterator
 from app import evolution, memory
 from app.db import get_db
 from app.domains import health, knowledge
-from app.llm import LLMError, ModelRouter
-from app.tools import TOOL_REGISTRY, execute_tool_with_policy, openai_tool_schemas
+from app.llm import LLMError, ModelRouter, reset_usage_uid, set_usage_uid
+from app.tools import TOOL_REGISTRY, execute_tool_with_policy, openai_tool_schemas, select_domains_for_text
 
 MAX_AGENT_STEPS = 7
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
@@ -25,20 +25,20 @@ def build_system_prompt(
     skills_block: str = "",
     reflections_block: str = "",
 ) -> str:
-    now = dt.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+    # 保持系统提示词前缀按自然日稳定（不含分钟时间戳），以最大化 DeepSeek / OpenAI 的 KV Prefix Cache 命中率
+    today = dt.datetime.now().strftime("%Y-%m-%d (%A)")
     summary_block = f"\n\n### 本次长对话前情摘要\n{session_summary}" if session_summary else ""
     return (
-        f"你是「合家 AI」，{user_name} 的专属可自我进化个人智能体。当前本地时间：{now}。\n\n"
+        f"你是「合家 AI」，{user_name} 的专属可自我进化个人智能体。今天日期：{today}。\n\n"
         "### 核心主动工作与自我进化原则\n"
         "1. 主动把事办成：面对需要多源搜集与深度分析的目标，调用 `start_deep_research` 在后台联网完成并推飞书；"
         "用户说“每天/每周帮我做 XX”时，调用 `create_scheduled_job` 注册持久化定时任务；"
-        "持续追踪某主题/RSS 时，调用 `add_watch_source` 加入信息雷达。\n"
-        "2. 精准克制地组合工具：查个人笔记用 `search_knowledge`；查股票实时价格/涨跌幅/官方公告必须用 `get_stock_quotes` 和 `get_stock_news_and_announcements`；"
+        "持续追踪某主题/RSS 时，加载 `proactive` 域并调用 `add_watch_source` 加入信息雷达。\n"
+        "2. 精准克制地组合工具：系统已按你的对话意图动态挂载相关领域工具；若当前工具列表里缺所需专业工具，立刻先调用 `enable_tool_domains` 解锁对应域（invest/health/study/office/knowledge/proactive/evolution）即可在同一轮继续调用。"
+        "查股票实时价格/公告用 `get_stock_quotes` / `get_stock_news_and_announcements`；"
         "**不要无脑调用 `web_search`**：国家儿童疫苗程序、学科原理、通用常识以及从个人档案就能直接回答的问题直接回答，只在需要最新实时外部动态或用户要求上网查时才用 `web_search`，且单次无结果不重复空搜；"
-        "凡涉及定量统计、盈亏/仓位/估值/相关性计算，务必调用 `run_python_analysis` 精确算完再回答，禁止心算瞎猜；"
-        "当用户要求做 PPT、写 Word 汇报/周报/方案、或做 Excel 数据表格时，直接调用 `generate_ppt` / `generate_docx` / `generate_xlsx` 生成真实可下载交付文件（先自动汇总已有实时数据或知识库内容，再直接产出成品文件）；"
-        "成人健康用 `log_health_entry`，小朋友/家人档案与体检疫苗用药用 `upsert_health_profile` / `log_health_event`；"
-        "学习陪练用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；投资复盘用 `create_invest_thesis` / `add_invest_review`。\n"
+        "凡涉及定量统计、盈亏/仓位/估值计算，务必调用 `run_python_analysis` 精确算完再回答，禁止心算瞎猜；"
+        "当用户要求做 PPT、写 Word 汇报/周报/方案或做 Excel 表格时，调用 `generate_ppt` / `generate_docx` / `generate_xlsx` 生成真实可下载交付文件。\n"
         "3. **持续自我进化**：当用户纠正你的做法、强调固定汇报风格或偏好工作流时，主动调用 `upsert_agent_skill` 将新规矩固化为可复用技能 SOP，下次自动遵循。\n"
         "4. **排版清爽**：结构化输出优先使用清晰的分级标题与要点列表；避免超过 3 列的宽表格（尤其飞书端阅读时），保持段落呼吸感。\n"
         "5. L1 写入自动提供撤销按钮；L2 删除会生成确认卡。健康与投资重在循证与风险提示，不编造未查到的事实。\n\n"
@@ -132,6 +132,7 @@ async def run_agent_turn(
     llm_router: ModelRouter,
     tier: str = "strong",
     max_recent: int = 10,
+    all_tools: bool = False,
 ) -> AsyncIterator[dict[str, Any]]:
     """执行一轮完整的流式 Agent 对话（含多步 Tool Calling、记忆持久化与引用收集）。"""
     clean_text = user_text.strip()[:8000]
@@ -186,21 +187,36 @@ async def run_agent_turn(
     skills_block = evolution.format_skills_for_prompt(matched_skills)
     reflections_block = await evolution.format_reflections_for_prompt(uid, limit=6)
     session_summary, history = await memory.get_session_context(uid, session_id, max_recent=max_recent)
+
+    # 仅在发往模型的最后一条用户消息附带精确时钟，避免破坏系统提示词的前缀缓存
+    now_hm = dt.datetime.now().strftime("%H:%M")
+    llm_history = [dict(m) for m in history]
+    if llm_history and llm_history[-1].get("role") == "user":
+        llm_history[-1]["content"] = f"{llm_history[-1]['content']}\n\n[当前本地时间 {now_hm}]"
+
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": build_system_prompt(user_name, memories_text, session_summary, skills_block, reflections_block)},
-        *history,
+        *llm_history,
     ]
 
-    tool_schemas = openai_tool_schemas()
+    active_domains = None if all_tools else select_domains_for_text(clean_text, history[:-1])
     tool_trace: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
     generated_files: list[dict[str, Any]] = []
-    ctx = {"llm_router": llm_router, "citations": citations, "files": generated_files, "session_id": session_id}
+    ctx: dict[str, Any] = {
+        "llm_router": llm_router,
+        "citations": citations,
+        "files": generated_files,
+        "session_id": session_id,
+        "active_domains": active_domains if active_domains is not None else set(),
+    }
 
     final_content = ""
+    uid_tok = set_usage_uid(uid)
     try:
         for step in range(MAX_AGENT_STEPS):
+            tool_schemas = openai_tool_schemas(None if all_tools else ctx["active_domains"])
             turn_content = ""
             turn_calls: list[dict[str, Any]] = []
             async for event in llm_router.stream_chat(messages, tools=tool_schemas, tier=tier):
@@ -284,10 +300,12 @@ async def run_agent_turn(
         err_msg = f"⚠️ {exc}"
         final_content = (final_content + "\n\n" + err_msg).strip() if final_content else err_msg
         yield {"type": "error", "error": str(exc)}
+    finally:
+        reset_usage_uid(uid_tok)
 
     # 去重 citations
     unique_citations = list({(c["doc_id"], c["snippet"][:40]): c for c in citations}.values())
-    msg_id = await _persist_assistant_message(uid, session_id, final_content, tool_trace, unique_citations, actions)
+    msg_id = await _persist_assistant_message(uid, session_id, final_content, tool_trace, unique_citations, actions, generated_files)
 
     # 后台提炼长期记忆、触发错题反思与滚动压缩摘要
     new_memories: list[dict[str, Any]] = []
@@ -321,13 +339,14 @@ async def _persist_assistant_message(
     tool_trace: list[dict[str, Any]],
     citations: list[dict[str, Any]],
     actions: list[dict[str, Any]],
+    files: list[dict[str, Any]] | None = None,
 ) -> int:
     now = int(time.time())
     async with get_db() as db:
         cur = await db.execute(
             """
-            INSERT INTO chat_messages(session_id, uid, role, content, tool_trace, citations, actions, created_at)
-            VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)
+            INSERT INTO chat_messages(session_id, uid, role, content, tool_trace, citations, actions, files, created_at)
+            VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?, ?)
             """,
             (
                 session_id,
@@ -336,6 +355,7 @@ async def _persist_assistant_message(
                 json.dumps(tool_trace, ensure_ascii=False),
                 json.dumps(citations, ensure_ascii=False),
                 json.dumps(actions, ensure_ascii=False),
+                json.dumps(files or [], ensure_ascii=False),
                 now,
             ),
         )

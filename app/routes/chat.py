@@ -88,7 +88,7 @@ async def get_session_messages(
             raise HTTPException(status_code=404, detail="会话不存在")
         cur2 = await db.execute(
             """
-            SELECT id, role, content, tool_trace, citations, actions, created_at
+            SELECT id, role, content, tool_trace, citations, actions, files, created_at
             FROM chat_messages WHERE session_id = ? AND uid = ? ORDER BY id ASC LIMIT 200
             """,
             (session_id, user["id"]),
@@ -111,6 +111,7 @@ async def get_session_messages(
                 a["status"] = action_status[a["id"]]["status"]
                 a["summary"] = action_status[a["id"]]["summary"]
         item["actions"] = acts
+        item["files"] = json.loads(item.get("files") or "[]")
         messages.append(item)
     return {"session": dict(session), "messages": messages}
 

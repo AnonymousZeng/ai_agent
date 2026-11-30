@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import secrets
 import time
 from typing import Any
@@ -14,7 +15,29 @@ from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
 from app.llm import ModelRouter
 
+logger = logging.getLogger("hejia.autonomous")
 _RUNNING_TASKS: dict[str, asyncio.Task] = {}
+
+
+async def recover_interrupted_tasks() -> int:
+    """服务启动时自愈：将因容器重启而中断的 running 后台任务标记为 failed，避免界面永久卡在执行中。"""
+    now = int(time.time())
+    async with get_db() as db:
+        cur = await db.execute(
+            """
+            UPDATE agent_tasks
+            SET status = 'failed',
+                error = '服务重启导致后台任务中断，请重新发起',
+                finished_at = ?
+            WHERE status = 'running'
+            """,
+            (now,),
+        )
+        await db.commit()
+        count = cur.rowcount or 0
+    if count:
+        logger.warning("Recovered %d interrupted running task(s) on startup", count)
+    return count
 
 
 # ---------------------------------------------------------------------------
@@ -261,6 +284,8 @@ async def start_background_task(
                     await create_notification(
                         uid, "合家 AI · 自我进化报告", body, kind="evolution", link_tab="evolution", push_feishu=notify_feishu, feishu_color="turquoise"
                     )
+            elif t_type == "custom_goal":
+                await _execute_custom_goal(task_id, uid, title, goal, llm_router, notify_feishu)
             else:
                 await _execute_deep_research(task_id, uid, title, goal, llm_router, notify_feishu)
         except Exception as exc:
@@ -283,6 +308,93 @@ async def start_background_task(
         _RUNNING_TASKS[task_id] = bg
 
     return await get_task(uid, task_id)
+
+
+async def _execute_custom_goal(
+    task_id: str,
+    uid: int,
+    title: str,
+    goal: str,
+    llm_router: ModelRouter,
+    notify_feishu: bool,
+) -> None:
+    """自主执行用户自定义的定时/后台目标（完整调用个人 Agent 工具链：学习、持仓、健康、知识库与办公交付）。"""
+    from app.agent import run_agent_turn
+
+    steps: list[dict[str, Any]] = []
+
+    def add_step(label: str, detail: str = ""):
+        steps.append({"label": label, "detail": detail, "at": int(time.time())})
+
+    async with get_db() as db:
+        cur = await db.execute("SELECT name FROM users WHERE id = ?", (uid,))
+        u_row = await cur.fetchone()
+        uname = u_row["name"] if u_row else "主人"
+        now = int(time.time())
+        sess_title = f"定时执行 · {title[:22]}"
+        cur2 = await db.execute(
+            "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, ?, '', ?, ?)",
+            (uid, sess_title, now, now),
+        )
+        sid = cur2.lastrowid
+        await db.commit()
+
+    add_step("启动个人智能体执行器", f"目标：{title}")
+    await _update_task(task_id, progress_pct=20, steps=steps)
+
+    agent_prompt = (
+        f"现在正在自动执行我预先设定的定时目标任务：**{title}**。\n"
+        f"具体要求：{goal}\n\n"
+        "请你直接主动调用相关工具（如查看我的学习目标与到期卡片、投资持仓与最新实时行情/公告、健康与家人档案、知识库或长期记忆等），"
+        "整合成一份结构清晰、可直接落地的最终交付内容；不要反问我，直接输出完整结论与行动清单。"
+    )
+
+    final_md = ""
+    used_tools: list[str] = []
+    created_files: list[dict[str, Any]] = []
+    async for ev in run_agent_turn(uid, uname, sid, agent_prompt, llm_router, tier="strong", max_recent=4):
+        if ev.get("type") == "tool_result":
+            tname = ev.get("name", "")
+            used_tools.append(tname)
+            add_step(f"调用工具 {tname}", str(ev.get("summary") or "")[:120])
+            await _update_task(task_id, progress_pct=min(80, 25 + len(used_tools) * 12), steps=steps)
+        elif ev.get("type") == "done":
+            final_md = ev.get("content") or ""
+            created_files = ev.get("files") or []
+
+    if not final_md:
+        final_md = f"定时任务《{title}》已执行，但模型未返回有效内容，请检查模型配置。"
+    if created_files:
+        file_lines = "\n".join(f"- 📎 {f.get('filename')}（可在网页端「文件」面板下载）" for f in created_files)
+        final_md = f"{final_md}\n\n### 本次自动生成的交付文件\n{file_lines}"
+
+    doc = await knowledge.ingest_document(
+        uid=uid,
+        title=f"【定时交付】{title[:90]}",
+        content=final_md,
+        source_type="digest",
+        tags="定时任务 自动交付",
+        llm_router=llm_router,
+    )
+    add_step("完成交付并存档推送", f"共调用 {len(used_tools)} 步工具，已存至知识库（文档 #{doc['id']}）")
+    await _update_task(
+        task_id,
+        status="completed",
+        progress_pct=100,
+        steps=steps,
+        result_markdown=final_md,
+        result_doc_id=doc["id"],
+        finished=True,
+    )
+    await create_notification(
+        uid=uid,
+        title=f"合家 AI · {title[:50]}",
+        body=final_md[:2600] + ("\n\n…（完整内容已自动存入知识库）" if len(final_md) > 2600 else ""),
+        kind="custom_goal",
+        link_tab="proactive",
+        push_feishu=notify_feishu,
+        feishu_color="blue",
+    )
 
 
 async def _execute_deep_research(
@@ -770,7 +882,7 @@ async def proactive_heartbeat_loop(llm_router: ModelRouter, stop_event: asyncio.
         try:
             await run_due_scheduled_jobs(llm_router)
         except Exception:
-            pass
+            logger.exception("proactive heartbeat loop tick failed")
         try:
             await asyncio.wait_for(stop_event.wait(), timeout=30.0)
         except asyncio.TimeoutError:

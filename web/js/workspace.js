@@ -668,8 +668,26 @@ function renderSettingsPane() {
   const f = store.feishuConfig || {};
   const s = store.searchSettings?.search || { provider: 'free', enabled: true };
   const sProviders = store.searchSettings?.providers || {};
+  const uToday = store.usageStats?.today || { calls: 0, prompt_tokens: 0, completion_tokens: 0, cache_hit_rate: 0, avg_tools: 0 };
+  const uWeek = store.usageStats?.last_7d || { calls: 0, prompt_tokens: 0, completion_tokens: 0, cache_hit_rate: 0, avg_tools: 0 };
+  const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
 
   return `
+    <h3>Token 消耗与动态路由效能</h3>
+    <div class="card stack">
+      <div class="grid2">
+        <div>
+          <div class="sub">今日调用 / 总 Token</div>
+          <strong>${uToday.calls} 次 · ${fmtK(uToday.prompt_tokens + uToday.completion_tokens)}</strong>
+        </div>
+        <div>
+          <div class="sub">前缀缓存命中率（今日 / 7日）</div>
+          <strong>${uToday.cache_hit_rate}% / ${uWeek.cache_hit_rate}%</strong>
+        </div>
+      </div>
+      <div class="sub">近 7 天共 ${uWeek.calls} 次模型请求（输入 ${fmtK(uWeek.prompt_tokens)} · 输出 ${fmtK(uWeek.completion_tokens)}），动态工具路由平均仅挂载 <strong>${uWeek.avg_tools || 0}</strong> 个工具（原全量 37 个）。</div>
+    </div>
+
     <h3>飞书主动推送与机器人</h3>
     <form class="card stack" id="feishuForm">
       <div class="row">

@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS chat_messages (
     tool_trace TEXT NOT NULL DEFAULT '[]',
     citations TEXT NOT NULL DEFAULT '[]',
     actions TEXT NOT NULL DEFAULT '[]',
+    files TEXT NOT NULL DEFAULT '[]',
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id ASC);
@@ -418,6 +419,19 @@ CREATE TABLE IF NOT EXISTS generated_files (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_generated_files_uid ON generated_files(uid, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS token_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    tier TEXT NOT NULL DEFAULT 'strong',
+    model TEXT NOT NULL DEFAULT '',
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
+    tool_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_token_usage_uid_created ON token_usage(uid, created_at DESC);
 """
 
 
@@ -436,6 +450,11 @@ async def init_db() -> None:
         cols = {row[1] for row in await cur.fetchall()}
         if "profile_id" not in cols:
             await db.execute("ALTER TABLE health_logs ADD COLUMN profile_id INTEGER")
+        # 兼容旧库：若 chat_messages 缺少 files 列则安全补充
+        cur2 = await db.execute("PRAGMA table_info(chat_messages)")
+        msg_cols = {row[1] for row in await cur2.fetchall()}
+        if "files" not in msg_cols:
+            await db.execute("ALTER TABLE chat_messages ADD COLUMN files TEXT NOT NULL DEFAULT '[]'")
         await db.commit()
 
 

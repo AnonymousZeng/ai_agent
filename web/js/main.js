@@ -90,7 +90,7 @@ async function loadAllData() {
 }
 
 async function refreshWorkspace() {
-  const [proactive, evolution, filesRes, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
+  const [proactive, evolution, filesRes, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes, usageRes] =
     await Promise.all([
       api('/proactive/overview'),
       api('/evolution/overview'),
@@ -106,6 +106,7 @@ async function refreshWorkspace() {
       api('/settings/models'),
       api('/settings/search'),
       api('/channels/feishu'),
+      api('/settings/usage'),
     ]);
   store.proactive = proactive;
   store.evolution = evolution;
@@ -124,6 +125,7 @@ async function refreshWorkspace() {
   store.modelSettings = modelRes;
   store.searchSettings = searchRes;
   store.feishuConfig = feishuRes.feishu || {};
+  store.usageStats = usageRes || null;
   store.hasModel = (modelRes.profiles || []).some((p) => (p.tier === 'strong' || p.tier === 'fast') && p.enabled && p.model);
   ensureTaskPoller();
 }

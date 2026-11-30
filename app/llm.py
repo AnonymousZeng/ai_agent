@@ -1,8 +1,10 @@
 """多模型异步路由器（strong / fast / vision / embedding），支持流式 SSE 与原生 Tool Calling。"""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import json
 import re
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -11,6 +13,15 @@ from app.config import unprotect_secret
 from app.db import get_db
 
 FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+_USAGE_UID: ContextVar[int | None] = ContextVar("hejia_usage_uid", default=None)
+
+
+def set_usage_uid(uid: int | None):
+    return _USAGE_UID.set(uid)
+
+
+def reset_usage_uid(token) -> None:
+    _USAGE_UID.reset(token)
 
 
 def parse_json_object(raw: str) -> dict[str, Any]:
@@ -79,12 +90,53 @@ class ModelRouter:
     def _endpoint(self, profile: dict[str, Any], suffix: str) -> str:
         return profile["base_url"].rstrip("/") + suffix
 
+    @staticmethod
+    def _extract_cache_hits(usage: dict[str, Any]) -> int:
+        if not isinstance(usage, dict):
+            return 0
+        if usage.get("prompt_cache_hit_tokens") is not None:
+            return int(usage.get("prompt_cache_hit_tokens") or 0)
+        details = usage.get("prompt_tokens_details") or {}
+        if isinstance(details, dict) and details.get("cached_tokens") is not None:
+            return int(details.get("cached_tokens") or 0)
+        return 0
+
+    async def _record_usage(
+        self,
+        uid: int | None,
+        tier: str,
+        model: str,
+        usage: dict[str, Any] | None,
+        tool_count: int = 0,
+    ) -> None:
+        if not isinstance(usage, dict):
+            return
+        pt = int(usage.get("prompt_tokens") or 0)
+        ct = int(usage.get("completion_tokens") or 0)
+        if pt <= 0 and ct <= 0:
+            return
+        hits = self._extract_cache_hits(usage)
+        eff_uid = uid if uid is not None else _USAGE_UID.get()
+        try:
+            async with get_db() as db:
+                await db.execute(
+                    """
+                    INSERT INTO token_usage(uid, tier, model, prompt_tokens, completion_tokens, cache_hit_tokens, tool_count, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (eff_uid, tier, model[:120], pt, ct, hits, max(0, int(tool_count)), int(time.time())),
+                )
+                await db.commit()
+        except Exception:
+            pass
+
     async def complete_text(
         self,
         messages: list[dict[str, Any]],
         tier: str = "fast",
         timeout: float = 35.0,
         temperature: float = 0.4,
+        uid: int | None = None,
     ) -> str:
         profile = await self.resolve(tier)
         if not profile:
@@ -106,6 +158,7 @@ class ModelRouter:
                 detail = resp.text[:240].strip()
                 raise LLMError(f"模型接口返回 HTTP {resp.status_code}：{detail or '请检查模型名称与密钥'}", 502)
             data = resp.json()
+            await self._record_usage(uid, tier, profile["model"], data.get("usage"), tool_count=0)
             content = data["choices"][0]["message"].get("content") or ""
             if not isinstance(content, str) or not content.strip():
                 raise LLMError("模型未返回有效文本内容", 502)
@@ -136,8 +189,9 @@ class ModelRouter:
         tier: str = "strong",
         timeout: float = 90.0,
         temperature: float = 0.5,
+        uid: int | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
-        """流式调用聊天模型，支持增量文本与原生 Tool Calling 片段重组。"""
+        """流式调用聊天模型，支持增量文本、原生 Tool Calling 片段重组与 Token/缓存统计。"""
         profile = await self.resolve(tier)
         if not profile:
             raise LLMError("尚未配置可用大模型，请先在设置中配置模型接口", 400)
@@ -147,6 +201,7 @@ class ModelRouter:
             "messages": messages,
             "temperature": temperature,
             "stream": True,
+            "stream_options": {"include_usage": True},
         }
         if tools:
             payload["tools"] = tools
@@ -154,17 +209,25 @@ class ModelRouter:
 
         content_parts: list[str] = []
         tool_accum: dict[int, dict[str, Any]] = {}
+        final_usage: dict[str, Any] | None = None
 
-        try:
+        async def _consume(req_payload: dict[str, Any]) -> AsyncIterator[dict[str, Any]]:
+            nonlocal final_usage
             async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
                 async with client.stream(
                     "POST",
                     self._endpoint(profile, "/chat/completions"),
                     headers=self._headers(profile),
-                    json=payload,
+                    json=req_payload,
                 ) as resp:
                     if resp.status_code >= 400:
                         raw_err = (await resp.aread()).decode("utf-8", errors="replace")[:240]
+                        if resp.status_code == 400 and "stream_options" in req_payload and "stream_options" in raw_err.lower():
+                            fallback_payload = dict(req_payload)
+                            fallback_payload.pop("stream_options", None)
+                            async for ev in _consume(fallback_payload):
+                                yield ev
+                            return
                         raise LLMError(f"模型接口返回 HTTP {resp.status_code}：{raw_err}", 502)
                     async for line in resp.aiter_lines():
                         if not line or not line.startswith("data:"):
@@ -176,6 +239,8 @@ class ModelRouter:
                             chunk = json.loads(data_str)
                         except ValueError:
                             continue
+                        if isinstance(chunk.get("usage"), dict):
+                            final_usage = chunk["usage"]
                         choices = chunk.get("choices") or []
                         if not choices:
                             continue
@@ -201,6 +266,10 @@ class ModelRouter:
                                 slot["function"]["name"] += fn["name"]
                             if fn.get("arguments"):
                                 slot["function"]["arguments"] += fn["arguments"]
+
+        try:
+            async for ev in _consume(payload):
+                yield ev
         except LLMError:
             raise
         except httpx.TimeoutException as exc:
@@ -208,11 +277,13 @@ class ModelRouter:
         except Exception as exc:
             raise LLMError(f"模型流式连接失败：{exc}", 502) from exc
 
+        await self._record_usage(uid, tier, profile["model"], final_usage, tool_count=len(tools or []))
         ordered_calls = [tool_accum[i] for i in sorted(tool_accum)]
         yield {
             "type": "assistant_turn",
             "content": "".join(content_parts),
             "tool_calls": ordered_calls,
+            "usage": final_usage,
         }
 
     async def embed(self, texts: list[str], timeout: float = 25.0) -> tuple[list[list[float]] | None, str]:

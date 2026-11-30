@@ -68,6 +68,19 @@ function renderMessageHTML(msg) {
     ? `<div class="action-strip">${msg.actions.map(renderActionCardHTML).join('')}</div>`
     : '';
 
+  const shownFileIds = new Set((msg.actions || []).filter((a) => a.status === 'applied' && a.file?.id).map((a) => a.file.id));
+  const extraFiles = (msg.files || []).filter((f) => f?.download_url && !shownFileIds.has(f.id));
+  const filesHTML = extraFiles.length
+    ? `<div class="action-strip">${extraFiles
+        .map(
+          (f) => `<div class="action-card">
+            <span>📎 ${esc(f.filename || f.title || '生成文件')}</span>
+            <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((f.file_type || '').toUpperCase())}</a>
+          </div>`
+        )
+        .join('')}</div>`
+    : '';
+
   const citesHTML = msg.citations?.length
     ? `<div class="cite-strip">${msg.citations
         .map(
@@ -84,6 +97,7 @@ function renderMessageHTML(msg) {
       ${traceHTML}
       <div class="bubble">${contentHTML}</div>
       ${actionsHTML}
+      ${filesHTML}
       ${citesHTML}
     </div>
   `;
@@ -176,6 +190,7 @@ export async function sendChatMessage(text, hooks) {
           assistantMsg.tool_trace = ev.tool_trace || [];
           assistantMsg.citations = ev.citations || [];
           assistantMsg.actions = ev.actions || [];
+          assistantMsg.files = ev.files || [];
           if (ev.new_memories?.length) {
             toast(`已自动沉淀 ${ev.new_memories.length} 条长期记忆`);
           }

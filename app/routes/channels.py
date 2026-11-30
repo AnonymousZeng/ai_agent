@@ -143,15 +143,8 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
             return {"ok": True, "duplicate": True}
         _SEEN_IDS.append(dedup_key)
 
-    if msg.get("message_type") != "text":
-        return {"ok": True}
-    try:
-        raw_text = json.loads(msg.get("content") or "{}").get("text", "")
-        text = _MENTION_RE.sub("", raw_text).strip()
-    except ValueError:
-        text = ""
-    if not text:
-        return {"ok": True}
+    msg_type = msg.get("message_type") or ""
+    raw_content = msg.get("content") or "{}"
 
     async def _reply_text(reply_body: str) -> None:
         replied = False
@@ -164,6 +157,35 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
         if not replied:
             await feishu.send_feishu_card(uid, "合家 AI 回复", reply_body, color="green")
 
+    if msg_type == "text":
+        try:
+            raw_text = json.loads(raw_content).get("text", "")
+            text = _MENTION_RE.sub("", raw_text).strip()
+        except ValueError:
+            text = ""
+    elif msg_type == "post":
+        text = _MENTION_RE.sub("", feishu.extract_feishu_post_text(raw_content)).strip()
+    else:
+        # 对图片、文件、语音等非文本消息给出友好说明，不再静默吞掉
+        type_label = {"image": "图片", "file": "文件", "audio": "语音", "media": "视频", "sticker": "表情包"}.get(
+            msg_type, f"「{msg_type or '未知类型'}」消息"
+        )
+        if msg_type != "sticker":
+            async def _reply_unsupported():
+                try:
+                    await _reply_text(
+                        f"已收到你发的{type_label}，不过我目前先支持**文字、富文本和网页链接**处理（图片/PDF/语音识别将在下一阶段接入）。\n\n"
+                        "你可以先用文字说明要点，或直接把文章链接发给我抓取入库。"
+                    )
+                except Exception as exc:
+                    logger.warning("Feishu unsupported-type reply failed: %s", exc)
+
+            asyncio.create_task(_reply_unsupported())
+        return {"ok": True}
+
+    if not text:
+        return {"ok": True}
+
     async def _handle_feishu_turn():
         try:
             # 快捷指令：/new 或 新对话 立即开启干净上下文（零模型 Token 消耗）
@@ -171,6 +193,10 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
                 await _resolve_feishu_session(uid, force_new=True)
                 await _reply_text("已开启全新对话窗口（短期上下文已清空；你的长期记忆、家人健康档案、知识库与技能 SOP 全部保留）。")
                 return
+
+            # 立刻点亮“思考中”表情回应，避免多步工具执行期间用户干等
+            if message_id:
+                asyncio.create_task(feishu.add_feishu_reaction(uid, message_id, "THINKING"))
 
             sid, _created = await _resolve_feishu_session(uid, force_new=False)
             final_reply = ""
@@ -194,6 +220,10 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
                         await _reply_text(f"文件《{rec['filename']}》已生成并保存到你的网页端「文件」面板，可登录网页一键下载。（飞书直传提示：{exc}）")
         except Exception as exc:
             logger.exception("Feishu background turn failed: %s", exc)
+            try:
+                await _reply_text(f"刚才处理这条消息时遇到了一点异常：{str(exc)[:180]}\n\n你可以稍后重试，或发送 `/new` 开启新对话。")
+            except Exception:
+                pass
 
     asyncio.create_task(_handle_feishu_turn())
     return {"ok": True}

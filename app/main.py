@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from app.autonomous import proactive_heartbeat_loop
+from app.autonomous import proactive_heartbeat_loop, recover_interrupted_tasks
 from app.config import WEB_DIR, is_https_enabled
 from app.db import get_db, init_db
 from app.llm import llm_router
@@ -18,6 +18,7 @@ from app.routes import auth, channels, chat, evolution, files, health, invest, k
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     await init_db()
+    await recover_interrupted_tasks()
     stop_event = asyncio.Event()
     heartbeat_task = asyncio.create_task(proactive_heartbeat_loop(llm_router, stop_event))
     try:

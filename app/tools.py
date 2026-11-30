@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -539,6 +540,25 @@ async def _tool_list_files(uid: int, args: dict[str, Any], ctx: dict[str, Any]) 
     return {"summary": f"共有 {len(files)} 份已生成的办公文件", "data": {"files": files}}
 
 
+async def _tool_enable_tool_domains(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    raw_domains = args.get("domains") or []
+    if isinstance(raw_domains, str):
+        raw_domains = [d.strip() for d in raw_domains.replace("，", ",").split(",") if d.strip()]
+    valid = [d for d in raw_domains if d in TOOL_DOMAINS and d != "core"]
+    active = ctx.setdefault("active_domains", set())
+    active.update(valid)
+    unlocked = []
+    for dom in valid:
+        for tname in TOOL_DOMAINS[dom]:
+            spec = TOOL_REGISTRY.get(tname)
+            if spec:
+                unlocked.append({"name": tname, "description": spec.description[:90]})
+    return {
+        "summary": f"已加载工具域：{', '.join(valid) or '无新增'}（新增 {len(unlocked)} 个工具）",
+        "data": {"enabled_domains": sorted(active), "unlocked_tools": unlocked},
+    }
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     spec.name: spec
     for spec in [
@@ -1064,12 +1084,150 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             risk_level="L0",
             handler=_tool_list_files,
         ),
+        ToolSpec(
+            name="enable_tool_domains",
+            description="按需解锁更多专业领域工具组。如果当前可见工具缺少你需要的能力，调用此工具立即加载对应域：invest(股票行情/公告/持仓复盘)、health(睡眠/家人与小朋友健康疫苗体检)、study(学习目标/复习卡/抽考)、office(生成PPT/Word/Excel)、knowledge(笔记保存/网页抓取/文档删改)、proactive(每日晨报/信息雷达/发飞书)、evolution(记忆管理/技能列表/反思进化)。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "domains": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": ["invest", "health", "study", "office", "knowledge", "proactive", "evolution"],
+                        },
+                        "description": "要加载的一个或多个领域名称",
+                    }
+                },
+                "required": ["domains"],
+            },
+            risk_level="L0",
+            handler=_tool_enable_tool_domains,
+        ),
     ]
 }
 
+TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
+    "core": (
+        "search_knowledge",
+        "web_search",
+        "save_personal_memory",
+        "run_python_analysis",
+        "start_deep_research",
+        "create_scheduled_job",
+        "upsert_agent_skill",
+        "enable_tool_domains",
+    ),
+    "invest": (
+        "get_stock_quotes",
+        "get_stock_news_and_announcements",
+        "create_invest_thesis",
+        "list_invest_theses",
+        "add_invest_review",
+    ),
+    "health": (
+        "log_health_entry",
+        "get_health_trends",
+        "upsert_health_profile",
+        "log_health_event",
+        "list_health_profiles_and_events",
+    ),
+    "study": (
+        "create_study_goal",
+        "generate_study_cards_from_doc",
+        "get_due_study_cards",
+        "submit_study_answer",
+    ),
+    "office": (
+        "generate_ppt",
+        "generate_docx",
+        "generate_xlsx",
+        "list_generated_files",
+    ),
+    "knowledge": (
+        "get_document_detail",
+        "save_knowledge_note",
+        "ingest_web_article",
+        "delete_knowledge_doc",
+    ),
+    "proactive": (
+        "run_proactive_briefing",
+        "add_watch_source",
+        "send_feishu_notice",
+    ),
+    "evolution": (
+        "list_personal_memories",
+        "delete_personal_memory",
+        "list_agent_skills",
+        "record_self_reflection",
+        "trigger_self_evolution",
+    ),
+}
 
-def openai_tool_schemas() -> list[dict[str, Any]]:
-    return [spec.to_openai_schema() for spec in TOOL_REGISTRY.values()]
+_DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "invest": (
+        "股", "持仓", "行情", "涨跌", "股价", "公告", "财报", "研报", "估值", "复盘",
+        "投资", "基金", "etf", "买入", "卖出", "止损", "仓位", "大盘", "a股", "港股", "美股",
+        "标的", "市盈率", "pe", "pb", "分红", "三花", "君正", "紫光", "古汉", "北京文化",
+    ),
+    "health": (
+        "健康", "睡眠", "睡了", "失眠", "精力", "情绪", "习惯", "打卡", "运动", "体重", "身高",
+        "体检", "疫苗", "发烧", "生病", "用药", "吃药", "医院", "过敏", "复查", "儿保", "血型",
+        "感冒", "咳嗽", "宝宝", "小朋友", "孩子", "娃", "果果", "家人", "档案",
+    ),
+    "study": (
+        "学习", "复习", "抽考", "卡片", "测验", "考考我", "考试", "背诵", "记忆卡", "学习目标",
+        "学习计划", "课程", "练习", "判分", "出题", "题目",
+    ),
+    "office": (
+        "ppt", "pptx", "幻灯片", "演示文稿", "word", "docx", "汇报", "周报", "月报", "方案书",
+        "报告文件", "excel", "xlsx", "表格", "电子表格", "生成文件", "导出", "下载文件", "做成文件",
+        "做份", "做个表", "写份报告", "写个方案",
+    ),
+    "knowledge": (
+        "知识库", "笔记", "摘录", "文档", "资料", "收藏", "抓取", "链接", "文章", "删掉文档",
+        "删除文档", "http://", "https://",
+    ),
+    "proactive": (
+        "晨报", "简报", "雷达", "订阅", "rss", "追踪", "关注源", "推送", "发飞书", "飞书群",
+        "通知我", "巡检", "日报",
+    ),
+    "evolution": (
+        "记忆", "忘了", "删记忆", "删除记忆", "技能", "sop", "进化", "反思", "错题", "规范",
+        "自我整理", "以后记得", "以后不要", "能力缺口", "工作流",
+    ),
+}
+
+_STOCK_CODE_RE = re.compile(r"\b(?:00|30|60|68)\d{4}\b")
+
+
+def select_domains_for_text(user_text: str, recent_history: list[dict[str, Any]] | None = None) -> set[str]:
+    """根据当前问题与近两轮对话上下文，按意图动态选择需要挂载的工具领域包。"""
+    chunks = [user_text or ""]
+    if recent_history:
+        for msg in recent_history[-3:]:
+            content = msg.get("content")
+            if isinstance(content, str) and content:
+                chunks.append(content[:280])
+    combined = "\n".join(chunks).lower()
+
+    selected: set[str] = set()
+    for dom, keywords in _DOMAIN_KEYWORDS.items():
+        if any(kw in combined for kw in keywords):
+            selected.add(dom)
+    if _STOCK_CODE_RE.search(combined):
+        selected.add("invest")
+    return selected
+
+
+def openai_tool_schemas(domains: set[str] | None = None) -> list[dict[str, Any]]:
+    """按固定确定性顺序返回工具 Schema（支持按领域动态裁剪以节省 Token 并保持前缀缓存稳定）。"""
+    if domains is None:
+        return [spec.to_openai_schema() for spec in TOOL_REGISTRY.values()]
+    allowed: set[str] = set(TOOL_DOMAINS["core"])
+    for dom in domains:
+        allowed.update(TOOL_DOMAINS.get(dom, ()))
+    return [spec.to_openai_schema() for name, spec in TOOL_REGISTRY.items() if name in allowed]
 
 
 async def execute_tool_with_policy(

@@ -264,6 +264,65 @@ async def reply_feishu_message(uid: int, message_id: str, text: str) -> bool:
     return True
 
 
+async def add_feishu_reaction(uid: int, message_id: str, emoji_type: str = "THINKING") -> bool:
+    """收到用户飞书消息后立即加一个“思考中”表情回应（秒级反馈，不污染聊天记录；缺权限时静默跳过）。"""
+    if not message_id:
+        return False
+    cfg = await get_feishu_config(uid, include_secrets=True)
+    if not cfg.get("app_id") or not cfg.get("app_secret"):
+        return False
+    try:
+        token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
+        async with httpx.AsyncClient(timeout=6.0) as client:
+            resp = await client.post(
+                f"{FEISHU_API}/im/v1/messages/{message_id}/reactions",
+                headers={"Authorization": f"Bearer {token}"},
+                json={"reaction_type": {"emoji_type": emoji_type}},
+            )
+            if resp.status_code >= 400:
+                return False
+            data = resp.json()
+            return data.get("code", 0) == 0
+    except Exception:
+        return False
+
+
+def extract_feishu_post_text(content_json: str) -> str:
+    """从飞书富文本（post）消息中提取纯文本与链接，避免富文本粘贴被忽略。"""
+    try:
+        parsed = json.loads(content_json or "{}")
+    except ValueError:
+        return ""
+    # 兼容直接包含 title/content 或嵌套在 zh_cn/en_us 下的格式
+    post_obj = parsed
+    if "content" not in parsed:
+        for lang in ("zh_cn", "en_us", "ja_jp"):
+            if isinstance(parsed.get(lang), dict):
+                post_obj = parsed[lang]
+                break
+    parts: list[str] = []
+    title = (post_obj.get("title") or "").strip()
+    if title:
+        parts.append(title)
+    for row in post_obj.get("content") or []:
+        if not isinstance(row, list):
+            continue
+        line_parts: list[str] = []
+        for elem in row:
+            if not isinstance(elem, dict):
+                continue
+            tag = elem.get("tag")
+            if tag == "text" and elem.get("text"):
+                line_parts.append(str(elem["text"]))
+            elif tag == "a":
+                t = str(elem.get("text") or "").strip()
+                href = str(elem.get("href") or "").strip()
+                line_parts.append(f"{t} ({href})" if t and href else (href or t))
+        if line_parts:
+            parts.append("".join(line_parts).strip())
+    return "\n".join(p for p in parts if p).strip()
+
+
 async def reply_feishu_file(uid: int, message_id: str, file_path: str, filename: str, file_type: str = "stream") -> bool:
     """上传生成的 PPT/Word/Excel 文件到飞书，并直接作为文件附件回复到用户对话窗口。"""
     cfg = await get_feishu_config(uid, include_secrets=True)
