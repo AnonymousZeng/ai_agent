@@ -36,6 +36,7 @@ def build_system_prompt(
         "2. 精准克制地组合工具：查个人笔记用 `search_knowledge`；查股票实时价格/涨跌幅/官方公告必须用 `get_stock_quotes` 和 `get_stock_news_and_announcements`；"
         "**不要无脑调用 `web_search`**：国家儿童疫苗程序、学科原理、通用常识以及从个人档案就能直接回答的问题直接回答，只在需要最新实时外部动态或用户要求上网查时才用 `web_search`，且单次无结果不重复空搜；"
         "凡涉及定量统计、盈亏/仓位/估值/相关性计算，务必调用 `run_python_analysis` 精确算完再回答，禁止心算瞎猜；"
+        "当用户要求做 PPT、写 Word 汇报/周报/方案、或做 Excel 数据表格时，直接调用 `generate_ppt` / `generate_docx` / `generate_xlsx` 生成真实可下载交付文件（先自动汇总已有实时数据或知识库内容，再直接产出成品文件）；"
         "成人健康用 `log_health_entry`，小朋友/家人档案与体检疫苗用药用 `upsert_health_profile` / `log_health_event`；"
         "学习陪练用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；投资复盘用 `create_invest_thesis` / `add_invest_review`。\n"
         "3. **持续自我进化**：当用户纠正你的做法、强调固定汇报风格或偏好工作流时，主动调用 `upsert_agent_skill` 将新规矩固化为可复用技能 SOP，下次自动遵循。\n"
@@ -194,7 +195,8 @@ async def run_agent_turn(
     tool_trace: list[dict[str, Any]] = []
     citations: list[dict[str, Any]] = []
     actions: list[dict[str, Any]] = []
-    ctx = {"llm_router": llm_router, "citations": citations, "session_id": session_id}
+    generated_files: list[dict[str, Any]] = []
+    ctx = {"llm_router": llm_router, "citations": citations, "files": generated_files, "session_id": session_id}
 
     final_content = ""
     try:
@@ -307,6 +309,7 @@ async def run_agent_turn(
         "tool_trace": tool_trace,
         "citations": unique_citations,
         "actions": actions,
+        "files": generated_files,
         "new_memories": new_memories,
     }
 

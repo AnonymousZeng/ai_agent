@@ -90,10 +90,11 @@ async function loadAllData() {
 }
 
 async function refreshWorkspace() {
-  const [proactive, evolution, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
+  const [proactive, evolution, filesRes, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
     await Promise.all([
       api('/proactive/overview'),
       api('/evolution/overview'),
+      api('/files'),
       api('/knowledge/docs'),
       api('/study/overview'),
       api('/invest/theses'),
@@ -108,6 +109,7 @@ async function refreshWorkspace() {
     ]);
   store.proactive = proactive;
   store.evolution = evolution;
+  store.files = filesRes.files || [];
   store.docs = docsRes.docs || [];
   store.study = studyRes;
   store.invest = investRes;
@@ -433,6 +435,16 @@ document.addEventListener('click', async (e) => {
   }
   if (target.dataset.delJob) { await api(`/proactive/jobs/${target.dataset.delJob}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
   if (target.dataset.delWatch) { await api(`/proactive/watch/${target.dataset.delWatch}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+
+  // 办公文件删除
+  if (target.dataset.delFile) {
+    if (!confirm('确认删除这份生成的办公文件？')) return;
+    await api(`/files/${target.dataset.delFile}`, { method: 'DELETE' });
+    await refreshWorkspace();
+    toast('文件已删除');
+    renderAll();
+    return;
+  }
 
   // 自我进化面板事件
   if (target.id === 'runEvolutionNow') {

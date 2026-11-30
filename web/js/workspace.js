@@ -22,8 +22,10 @@ export function renderWorkspaceHTML() {
   const unread = store.proactive?.unread_count || 0;
   const dueStudy = store.study?.due_cards?.length || 0;
   const skillCount = (store.evolution?.skills || []).filter((s) => s.enabled).length;
+  const fileCount = (store.files || []).length;
   const tabs = [
     ['proactive', `主动${unread ? `(${unread})` : ''}`],
+    ['files', `文件${fileCount ? `(${fileCount})` : ''}`],
     ['evolution', `进化${skillCount ? `(${skillCount})` : ''}`],
     ['knowledge', '知识'],
     ['study', `学习${dueStudy ? `(${dueStudy})` : ''}`],
@@ -35,6 +37,7 @@ export function renderWorkspaceHTML() {
 
   let content = '';
   if (store.wsTab === 'proactive') content = renderProactivePane();
+  else if (store.wsTab === 'files') content = renderFilesPane();
   else if (store.wsTab === 'evolution') content = renderEvolutionPane();
   else if (store.wsTab === 'knowledge') content = renderKnowledgePane();
   else if (store.wsTab === 'study') content = renderStudyPane();
@@ -48,6 +51,53 @@ export function renderWorkspaceHTML() {
       ${tabs.map(([k, label]) => `<button type="button" class="${store.wsTab === k ? 'on' : ''}" data-ws-tab="${k}">${label}</button>`).join('')}
     </div>
     <div class="ws-body">${content}</div>
+  `;
+}
+
+/* ==================== 1.2 线上办公文件交付面板（PPT / Word / Excel） ==================== */
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  return (n / (1024 * 1024)).toFixed(1) + ' MB';
+}
+
+function renderFilesPane() {
+  const list = store.files || [];
+  const typeLabel = { pptx: 'PPT 演示', docx: 'Word 文档', xlsx: 'Excel 表格' };
+  return `
+    <div class="row">
+      <h3>办公文件交付</h3>
+      <span class="badge">${list.length} 份</span>
+    </div>
+    <p class="sub">在网页或飞书直接说要做什么 PPT、汇报文档或表格，生成后自动存档在这里并尝试直传飞书。</p>
+    <div class="wrap">
+      <button type="button" class="btn sm primary" data-prompt="帮我结合我的投资持仓与最新实时行情，制作一份 6 页商务风格 PPT（含数据指标卡、持仓对比表和下阶段行动清单），生成 .pptx 文件">＋ 做汇报 PPT</button>
+      <button type="button" class="btn sm" data-prompt="帮我写一份结构化的工作周报/复盘汇报 Word 文档（.docx），先问我本周核心完成项或基于我最近的知识库记录起草">＋ 写 Word 汇报</button>
+      <button type="button" class="btn sm" data-prompt="查一下我持仓股票的实时行情，帮我制作一份带汇总公式的 Excel 跟踪表格（.xlsx）">＋ 做 Excel 表格</button>
+    </div>
+    <div class="stack">
+      ${
+        list.length
+          ? list
+              .map(
+                (f) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(f.title)}</span>
+                    <span class="badge">${esc(typeLabel[f.file_type] || f.file_type.toUpperCase())}</span>
+                  </div>
+                  <div class="sub" style="font-size:12px;margin-top:4px">${esc(f.filename)} · ${fmtBytes(f.size_bytes)} · ${fmtTime(f.created_at)}</div>
+                  ${f.summary ? `<p class="sub" style="margin-top:4px">${esc(f.summary)}</p>` : ''}
+                  <div class="wrap" style="margin-top:8px">
+                    <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none">⬇ 下载文件</a>
+                    <button type="button" class="btn sm danger" data-del-file="${esc(f.id)}">删除</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">还没有生成的办公文件。点上方快捷按钮或在飞书直接让助理生成 PPT / Word / Excel！</div>'
+      }
+    </div>
   `;
 }
 

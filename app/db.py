@@ -404,6 +404,20 @@ CREATE TABLE IF NOT EXISTS evolution_runs (
     created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_evolution_runs_uid ON evolution_runs(uid, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS generated_files (
+    id TEXT PRIMARY KEY,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    summary TEXT NOT NULL DEFAULT '',
+    session_id INTEGER REFERENCES chat_sessions(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_generated_files_uid ON generated_files(uid, created_at DESC);
 """
 
 

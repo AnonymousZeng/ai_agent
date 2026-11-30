@@ -14,6 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from app import artifacts
 from app.agent import run_agent_turn
 from app.auth import get_current_user
 from app.channels import feishu
@@ -173,11 +174,24 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
 
             sid, _created = await _resolve_feishu_session(uid, force_new=False)
             final_reply = ""
+            created_files: list[dict[str, Any]] = []
             async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong", max_recent=8):
                 if ev.get("type") == "done":
                     final_reply = ev.get("content") or ""
+                    created_files = ev.get("files") or []
             if final_reply:
                 await _reply_text(final_reply)
+            # 若本轮生成了 PPT / Word / Excel 文件，直接上传并作为文件附件发到飞书聊天窗口
+            if created_files and message_id:
+                for f_item in created_files[:3]:
+                    rec = await artifacts.get_file_record(uid, f_item["id"])
+                    if not rec:
+                        continue
+                    try:
+                        await feishu.reply_feishu_file(uid, message_id, rec["file_path"], rec["filename"], rec["file_type"])
+                    except Exception as exc:
+                        logger.warning("Feishu file reply failed (%s): %s", rec["filename"], exc)
+                        await _reply_text(f"文件《{rec['filename']}》已生成并保存到你的网页端「文件」面板，可登录网页一键下载。（飞书直传提示：{exc}）")
         except Exception as exc:
             logger.exception("Feishu background turn failed: %s", exc)
 

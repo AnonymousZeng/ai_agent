@@ -262,3 +262,40 @@ async def reply_feishu_message(uid: int, message_id: str, text: str) -> bool:
         if data.get("code", 0) != 0:
             raise RuntimeError(f"飞书回复失败（code={data.get('code')}）：{data.get('msg')}")
     return True
+
+
+async def reply_feishu_file(uid: int, message_id: str, file_path: str, filename: str, file_type: str = "stream") -> bool:
+    """上传生成的 PPT/Word/Excel 文件到飞书，并直接作为文件附件回复到用户对话窗口。"""
+    cfg = await get_feishu_config(uid, include_secrets=True)
+    if not cfg.get("app_id") or not cfg.get("app_secret"):
+        return False
+    token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
+    feishu_type = {"pptx": "ppt", "docx": "doc", "xlsx": "xls", "pdf": "pdf"}.get(file_type, "stream")
+    with open(file_path, "rb") as f:
+        raw_bytes = f.read()
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        up = await client.post(
+            f"{FEISHU_API}/im/v1/files",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"file_type": feishu_type, "file_name": filename[:120]},
+            files={"file": (filename[:120], raw_bytes, "application/octet-stream")},
+        )
+        up.raise_for_status()
+        up_data = up.json()
+        if up_data.get("code", 0) != 0:
+            raise RuntimeError(f"飞书文件上传失败（code={up_data.get('code')}）：{up_data.get('msg')}")
+        file_key = (up_data.get("data") or {}).get("file_key")
+        if not file_key:
+            raise RuntimeError("飞书未返回 file_key")
+
+        rep = await client.post(
+            f"{FEISHU_API}/im/v1/messages/{message_id}/reply",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"msg_type": "file", "content": json.dumps({"file_key": file_key}, ensure_ascii=False)},
+        )
+        rep.raise_for_status()
+        rep_data = rep.json()
+        if rep_data.get("code", 0) != 0:
+            raise RuntimeError(f"飞书发送文件消息失败（code={rep_data.get('code')}）：{rep_data.get('msg')}")
+    return True

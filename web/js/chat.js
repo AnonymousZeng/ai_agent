@@ -100,9 +100,12 @@ function renderActionCardHTML(a) {
     </div>`;
   }
   if (a.risk_level === 'L1' && a.status === 'applied') {
+    const dlBtn = a.file?.download_url
+      ? `<a class="btn sm primary" href="${esc(a.file.download_url)}" download="${esc(a.file.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((a.file.file_type || '').toUpperCase())}</a>`
+      : '';
     return `<div class="action-card">
       <span>${esc(a.summary)}</span>
-      <button type="button" class="btn sm" data-undo-act="${esc(a.id)}">撤销</button>
+      <span class="wrap">${dlBtn}<button type="button" class="btn sm" data-undo-act="${esc(a.id)}">撤销</button></span>
     </div>`;
   }
   const tag = a.status === 'undone' ? '已撤销' : a.status === 'cancelled' ? '已取消' : '已确认';

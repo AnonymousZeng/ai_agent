@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from app import autonomous, evolution, market, memory, sandbox, search
+from app import artifacts, autonomous, evolution, market, memory, sandbox, search
 from app.channels import feishu
 from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
@@ -478,6 +478,67 @@ async def _tool_trigger_evolution(uid: int, args: dict[str, Any], ctx: dict[str,
     }
 
 
+# --- V4 线上办公文档交付工具（PPT / Word / Excel）---
+async def _tool_generate_ppt(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    file_info = await artifacts.create_ppt(
+        uid=uid,
+        title=str(args.get("title") or "演示文稿"),
+        subtitle=str(args.get("subtitle") or ""),
+        slides=args.get("slides") if isinstance(args.get("slides"), list) else [],
+        theme=str(args.get("theme") or "business"),
+        author=str(args.get("author") or ""),
+        session_id=ctx.get("session_id"),
+    )
+    ctx.setdefault("files", []).append(file_info)
+    return {
+        "summary": f"已生成 PPT《{file_info['filename']}》（{file_info['summary']}）",
+        "undo_payload": {"kind": "delete_file", "file_id": file_info["id"]},
+        "file": file_info,
+        "data": file_info,
+    }
+
+
+async def _tool_generate_docx(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    file_info = await artifacts.create_docx(
+        uid=uid,
+        title=str(args.get("title") or "汇报文档"),
+        subtitle=str(args.get("subtitle") or ""),
+        executive_summary=str(args.get("executive_summary") or ""),
+        sections=args.get("sections") if isinstance(args.get("sections"), list) else None,
+        markdown_body=str(args.get("markdown_body") or ""),
+        author=str(args.get("author") or ""),
+        session_id=ctx.get("session_id"),
+    )
+    ctx.setdefault("files", []).append(file_info)
+    return {
+        "summary": f"已生成 Word 文档《{file_info['filename']}》（{file_info['summary']}）",
+        "undo_payload": {"kind": "delete_file", "file_id": file_info["id"]},
+        "file": file_info,
+        "data": file_info,
+    }
+
+
+async def _tool_generate_xlsx(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    file_info = await artifacts.create_xlsx(
+        uid=uid,
+        title=str(args.get("title") or "数据表格"),
+        sheets=args.get("sheets") if isinstance(args.get("sheets"), list) else [],
+        session_id=ctx.get("session_id"),
+    )
+    ctx.setdefault("files", []).append(file_info)
+    return {
+        "summary": f"已生成 Excel 表格《{file_info['filename']}》（{file_info['summary']}）",
+        "undo_payload": {"kind": "delete_file", "file_id": file_info["id"]},
+        "file": file_info,
+        "data": file_info,
+    }
+
+
+async def _tool_list_files(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    files = await artifacts.list_files(uid, limit=20)
+    return {"summary": f"共有 {len(files)} 份已生成的办公文件", "data": {"files": files}}
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     spec.name: spec
     for spec in [
@@ -888,6 +949,121 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             risk_level="L0",
             handler=_tool_trigger_evolution,
         ),
+        ToolSpec(
+            name="generate_ppt",
+            description="生成一份精美的 16:9 专业 PPT 演示文稿 (.pptx) 并提供下载/飞书发送。当用户要求做 PPT、汇报幻灯片、复盘演示时调用。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "PPT 主标题"},
+                    "subtitle": {"type": "string", "description": "副标题"},
+                    "theme": {"type": "string", "enum": ["business", "forest", "minimal"], "description": "配色主题：business(商务深蓝)/forest(纸白墨绿)/minimal(极简白)"},
+                    "author": {"type": "string"},
+                    "slides": {
+                        "type": "array",
+                        "description": "内容页列表（封面自动生成，这里填正文各页）",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "title": {"type": "string"},
+                                "layout": {"type": "string", "enum": ["bullets", "two_column", "table"]},
+                                "metrics": {
+                                    "type": "array",
+                                    "items": {"type": "object", "properties": {"label": {"type": "string"}, "value": {"type": "string"}}},
+                                },
+                                "bullets": {"type": "array", "items": {"type": "string"}},
+                                "left_title": {"type": "string"},
+                                "left_bullets": {"type": "array", "items": {"type": "string"}},
+                                "right_title": {"type": "string"},
+                                "right_bullets": {"type": "array", "items": {"type": "string"}},
+                                "table": {
+                                    "type": "object",
+                                    "properties": {
+                                        "headers": {"type": "array", "items": {"type": "string"}},
+                                        "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                                    },
+                                },
+                                "notes": {"type": "string", "description": "演讲者备注"},
+                            },
+                            "required": ["title"],
+                        },
+                    },
+                },
+                "required": ["title", "slides"],
+            },
+            risk_level="L1",
+            handler=_tool_generate_ppt,
+        ),
+        ToolSpec(
+            name="generate_docx",
+            description="生成正式排版的 Word 汇报文档、周报、方案书或复盘报告 (.docx)。支持结构化章节（含正文、要点、表格、提示框）或直接传 Markdown 正文。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "subtitle": {"type": "string"},
+                    "executive_summary": {"type": "string", "description": "顶部绿色高亮核心摘要"},
+                    "author": {"type": "string"},
+                    "markdown_body": {"type": "string", "description": "可选：直接传入 Markdown 正文自动转 Word"},
+                    "sections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "heading": {"type": "string"},
+                                "level": {"type": "integer"},
+                                "paragraphs": {"type": "array", "items": {"type": "string"}},
+                                "bullets": {"type": "array", "items": {"type": "string"}},
+                                "callout": {"type": "string"},
+                                "table": {
+                                    "type": "object",
+                                    "properties": {
+                                        "headers": {"type": "array", "items": {"type": "string"}},
+                                        "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+                "required": ["title"],
+            },
+            risk_level="L1",
+            handler=_tool_generate_docx,
+        ),
+        ToolSpec(
+            name="generate_xlsx",
+            description="生成美观的多工作表 Excel 电子表格 (.xlsx)，自动配表头样式、筛选、冻结首行、中文列宽和原生 Excel 公式（如 =SUM(C2:C6)）。适用于持仓表、工作进度表、预算台账、统计分析表。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "sheets": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string", "description": "工作表名"},
+                                "headers": {"type": "array", "items": {"type": "string"}},
+                                "rows": {"type": "array", "items": {"type": "array"}},
+                                "summary_row": {"type": "array", "description": "可选底部合计/汇总行（支持公式如 =SUM(B2:B6)）"},
+                            },
+                            "required": ["name", "headers", "rows"],
+                        },
+                    },
+                },
+                "required": ["title", "sheets"],
+            },
+            risk_level="L1",
+            handler=_tool_generate_xlsx,
+        ),
+        ToolSpec(
+            name="list_generated_files",
+            description="查看已生成的 PPT、Word 和 Excel 办公文件清单及下载链接。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_list_files,
+        ),
     ]
 }
 
@@ -966,6 +1142,8 @@ async def execute_tool_with_policy(
             "status": "applied",
             "summary": res["summary"],
         }
+        if res.get("file"):
+            action_card["file"] = res["file"]
         return {"ok": True, "summary": res["summary"], "data": res["data"]}, action_card
 
     return {"ok": True, "summary": res["summary"], "data": res["data"]}, None
@@ -1035,6 +1213,8 @@ async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
         await invest.delete_thesis(uid, int(undo["thesis_id"]))
     elif kind == "delete_skill":
         await evolution.delete_skill(uid, int(undo["skill_id"]))
+    elif kind == "delete_file":
+        await artifacts.delete_file(uid, str(undo["file_id"]))
     else:
         raise ValueError("该操作不支持自动撤销")
 
