@@ -5,6 +5,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -103,7 +104,88 @@ def _feishu_sign(secret: str, timestamp: str) -> str:
     return base64.b64encode(digest).decode("ascii")
 
 
+_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$")
+
+
+def _split_table_row(line: str) -> list[str]:
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in stripped.split("|")]
+
+
+def format_markdown_for_feishu(markdown_body: str) -> str:
+    """将标准 GFM 转为飞书卡片原生美观排版（自动把不支持的 |---| 表格转为结构化条目块，美化标题）。"""
+    lines = (markdown_body or "").replace("\r\n", "\n").split("\n")
+    out: list[str] = []
+    i = 0
+    in_code = False
+
+    while i < len(lines):
+        line = lines[i]
+        if line.strip().startswith("```"):
+            in_code = not in_code
+            out.append(line)
+            i += 1
+            continue
+        if in_code:
+            out.append(line)
+            i += 1
+            continue
+
+        # 检测 Markdown 表格（表头行 + |---| 分隔行）
+        if (
+            "|" in line
+            and i + 1 < len(lines)
+            and _TABLE_SEP_RE.match(lines[i + 1])
+        ):
+            headers = _split_table_row(line)
+            i += 2
+            rows: list[list[str]] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(_split_table_row(lines[i]))
+                i += 1
+            if rows:
+                for row in rows:
+                    cells = [c for c in row]
+                    if len(headers) >= 2 and len(cells) >= 2:
+                        lead = f"**{cells[0]} · {cells[1]}**" if cells[0] and cells[1] else f"**{cells[0] or cells[1]}**"
+                        rest_parts = []
+                        for col_idx in range(2, len(cells)):
+                            val = cells[col_idx].strip()
+                            if not val:
+                                continue
+                            h = headers[col_idx] if col_idx < len(headers) else ""
+                            rest_parts.append(f"{h}：{val}" if h else val)
+                        if rest_parts:
+                            out.append(f"• {lead}\n  " + "；".join(rest_parts))
+                        else:
+                            out.append(f"• {lead}")
+                    else:
+                        out.append("• " + " · ".join(c for c in cells if c))
+                out.append("")
+            continue
+
+        # 美化 # / ## / ### 标题（飞书旧版卡片 markdown 不解析 ###）
+        hm = re.match(r"^\s*#{1,4}\s+(.+)$", line)
+        if hm:
+            title_txt = hm.group(1).strip().strip("*")
+            out.append(f"\n**▌ {title_txt}**")
+            i += 1
+            continue
+
+        out.append(line)
+        i += 1
+
+    text = "\n".join(out)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    return text
+
+
 def build_feishu_card(title: str, markdown_body: str, color: str = "green", footer: str = "合家 AI · 主动智能助手") -> dict[str, Any]:
+    formatted = format_markdown_for_feishu(markdown_body)
     return {
         "config": {"wide_screen_mode": True},
         "header": {
@@ -111,7 +193,7 @@ def build_feishu_card(title: str, markdown_body: str, color: str = "green", foot
             "template": color if color in ("green", "blue", "orange", "red", "wathet", "turquoise") else "green",
         },
         "elements": [
-            {"tag": "markdown", "content": markdown_body[:3800]},
+            {"tag": "markdown", "content": formatted[:3800]},
             {"tag": "hr"},
             {"tag": "note", "elements": [{"tag": "plain_text", "content": footer}]},
         ],

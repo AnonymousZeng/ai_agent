@@ -8,34 +8,42 @@ import re
 import time
 from typing import Any, AsyncIterator
 
-from app import memory
+from app import evolution, memory
 from app.db import get_db
 from app.domains import health, knowledge
 from app.llm import LLMError, ModelRouter
 from app.tools import TOOL_REGISTRY, execute_tool_with_policy, openai_tool_schemas
 
-MAX_AGENT_STEPS = 6
+MAX_AGENT_STEPS = 7
 URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
-def build_system_prompt(user_name: str, memories_text: str, session_summary: str) -> str:
+def build_system_prompt(
+    user_name: str,
+    memories_text: str,
+    session_summary: str,
+    skills_block: str = "",
+    reflections_block: str = "",
+) -> str:
     now = dt.datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
     summary_block = f"\n\n### 本次长对话前情摘要\n{session_summary}" if session_summary else ""
     return (
-        f"你是「合家 AI」，{user_name} 的专属自主个人智能体。当前本地时间：{now}。\n\n"
-        "### 核心主动工作原则\n"
-        "1. 不要只做被动问答机，要主动帮用户把事办成：面对需要多源搜集、对比与长报告的目标，直接调用 `start_deep_research` 在后台联网完成并推飞书；"
-        "用户说“每天/每周帮我做 XX”时，主动调用 `create_scheduled_job` 注册成持久化定时任务；"
-        "用户提到想持续追踪某主题/标的/RSS 时，调用 `add_watch_source` 加入信息雷达。\n"
-        "2. 积极组合多步工具：查知识库用 `search_knowledge`，查最新外部资讯用 `web_search`；"
-        "凡涉及股票价格、涨跌幅、估值、财报公告或持仓跟踪，务必优先调用 `get_stock_quotes` 和 `get_stock_news_and_announcements` 获取真实秒级数据与官方公告；"
-        "用户提到本人睡眠/精力/习惯用 `log_health_entry`，提到小朋友或家人的基础档案/体检/疫苗/发烧用药/复查用 `upsert_health_profile` 或 `log_health_event`（务必提取 `next_due_date` 复查日期以自动提醒）；"
-        "涉及学习目标/刷题复习用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；"
-        "涉及投资逻辑与复盘用 `create_invest_thesis` / `add_invest_review`。\n"
-        "3. 基于知识库回答时，用 [1]、[2] 标注对应引用来源；不编造未查询到的个人数据。\n"
-        "4. L1 写入工具执行后系统会自动提供一键撤销按钮；L2 删除操作会生成确认卡片，请说明影响并提醒点击确认。\n"
-        "5. 健康和投资方面不给临床处方或具体买卖指令，重在权威循证整理、规律预警与决策逻辑推演。\n\n"
+        f"你是「合家 AI」，{user_name} 的专属可自我进化个人智能体。当前本地时间：{now}。\n\n"
+        "### 核心主动工作与自我进化原则\n"
+        "1. 主动把事办成：面对需要多源搜集与深度分析的目标，调用 `start_deep_research` 在后台联网完成并推飞书；"
+        "用户说“每天/每周帮我做 XX”时，调用 `create_scheduled_job` 注册持久化定时任务；"
+        "持续追踪某主题/RSS 时，调用 `add_watch_source` 加入信息雷达。\n"
+        "2. 精准组合工具：查知识库用 `search_knowledge`，外部资讯用 `web_search`；"
+        "凡涉及股票价格、涨跌幅、估值、财报公告或持仓跟踪，优先调用 `get_stock_quotes` 和 `get_stock_news_and_announcements`；"
+        "凡涉及定量统计、盈亏/仓位/估值/相关性计算，务必调用 `run_python_analysis` 精确算完再回答，禁止心算瞎猜；"
+        "成人健康用 `log_health_entry`，小朋友/家人档案与体检疫苗用药用 `upsert_health_profile` / `log_health_event`；"
+        "学习陪练用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；投资复盘用 `create_invest_thesis` / `add_invest_review`。\n"
+        "3. **持续自我进化**：当用户纠正你的做法、强调固定汇报风格或偏好工作流时，主动调用 `upsert_agent_skill` 将新规矩固化为可复用技能 SOP，下次自动遵循。\n"
+        "4. **排版清爽**：结构化输出优先使用清晰的分级标题与要点列表；避免超过 3 列的宽表格（尤其飞书端阅读时），保持段落呼吸感。\n"
+        "5. L1 写入自动提供撤销按钮；L2 删除会生成确认卡。健康与投资重在循证与风险提示，不编造未查到的事实。\n\n"
         f"### 关于 {user_name} 的长期个人记忆\n{memories_text}"
+        f"{skills_block}"
+        f"{reflections_block}"
         f"{summary_block}"
     )
 
@@ -172,9 +180,12 @@ async def run_agent_turn(
         return
 
     memories_text = await memory.format_memories_for_prompt(uid, max_items=20)
+    matched_skills = await evolution.select_relevant_skills(uid, clean_text, limit=3)
+    skills_block = evolution.format_skills_for_prompt(matched_skills)
+    reflections_block = await evolution.format_reflections_for_prompt(uid, limit=6)
     session_summary, history = await memory.get_session_context(uid, session_id, max_recent=12)
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": build_system_prompt(user_name, memories_text, session_summary)},
+        {"role": "system", "content": build_system_prompt(user_name, memories_text, session_summary, skills_block, reflections_block)},
         *history,
     ]
 
@@ -275,7 +286,7 @@ async def run_agent_turn(
     unique_citations = list({(c["doc_id"], c["snippet"][:40]): c for c in citations}.values())
     msg_id = await _persist_assistant_message(uid, session_id, final_content, tool_trace, unique_citations, actions)
 
-    # 后台提炼长期记忆与滚动压缩摘要（不阻塞主响应太久，可快速返回或异步执行）
+    # 后台提炼长期记忆、触发错题反思与滚动压缩摘要
     new_memories: list[dict[str, Any]] = []
     if final_content and not final_content.startswith("⚠️"):
         try:
@@ -286,6 +297,7 @@ async def run_agent_turn(
         except Exception:
             new_memories = []
         asyncio.create_task(memory.maybe_compact_session_summary(uid, session_id, llm_router))
+        asyncio.create_task(evolution.reflect_on_turn(uid, clean_text, final_content, tool_trace, llm_router))
 
     yield {
         "type": "done",

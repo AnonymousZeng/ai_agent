@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from app import autonomous, market, memory, search
+from app import autonomous, evolution, market, memory, sandbox, search
 from app.channels import feishu
 from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
@@ -425,6 +425,59 @@ async def _tool_delete_memory(uid: int, args: dict[str, Any], ctx: dict[str, Any
     return {"summary": f"已删除长期记忆：{deleted['content'][:40]}", "data": {"deleted": True}}
 
 
+# --- V3 自我进化引擎与计算沙箱工具 ---
+async def _tool_upsert_skill(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    sk = await evolution.upsert_skill(
+        uid=uid,
+        name=str(args.get("name") or ""),
+        trigger_hint=str(args.get("trigger_hint") or "全局"),
+        instructions=str(args.get("instructions") or ""),
+        auto_evolved=True,
+        change_note=str(args.get("change_note") or "对话沉淀技能"),
+    )
+    return {
+        "summary": f"已沉淀/升级个人技能《{sk['name']}》(v{sk['version']})",
+        "undo_payload": {"kind": "delete_skill", "skill_id": sk["id"]},
+        "data": sk,
+    }
+
+
+async def _tool_list_skills(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    items = await evolution.list_skills(uid)
+    return {"summary": f"当前掌握 {len(items)} 项个人专属技能 SOP", "data": {"skills": items}}
+
+
+async def _tool_record_reflection(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    ref = await evolution.record_reflection(
+        uid=uid,
+        source_type="user_correction",
+        trigger_summary=str(args.get("trigger_summary") or "主动反思"),
+        root_cause=str(args.get("root_cause") or ""),
+        lesson=str(args.get("lesson") or ""),
+        capability_gap=str(args.get("capability_gap") or ""),
+    )
+    return {"summary": f"已记录自我反思教训：{ref['lesson'][:42]}", "data": ref}
+
+
+async def _tool_run_python(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    res = await sandbox.run_python_analysis(
+        code=str(args.get("code") or ""),
+        data=args.get("data"),
+        timeout=8.0,
+    )
+    if not res["ok"]:
+        return {"summary": f"Python 计算执行出错：{res.get('error', '')[:80]}", "data": res}
+    return {"summary": "已完成受控 Python 精确计算与数据分析", "data": res}
+
+
+async def _tool_trigger_evolution(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    run = await evolution.run_self_evolution(uid, ctx["llm_router"], run_type="manual")
+    return {
+        "summary": f"自我进化整理完成：合并记忆 {run['memories_merged']} 条，升级技能 {run['skills_updated']} 项",
+        "data": run,
+    }
+
+
 TOOL_REGISTRY: dict[str, ToolSpec] = {
     spec.name: spec
     for spec in [
@@ -775,6 +828,66 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             risk_level="L2",
             handler=_tool_delete_memory,
         ),
+        ToolSpec(
+            name="upsert_agent_skill",
+            description="沉淀或升级一条可复用的个人专属技能 SOP（Playbook）。当用户教你某种固定工作流程、汇报格式、分析标准或纠正你的做法时，务必主动调用此工具将套路固化，下次自动复用。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "简短技能名，如：持仓复盘SOP"},
+                    "trigger_hint": {"type": "string", "description": "触发场景关键词（或填 '全局' 表示始终生效）"},
+                    "instructions": {"type": "string", "description": "清晰可执行的步骤、工具组合与输出规范"},
+                    "change_note": {"type": "string", "description": "本次升级原因"},
+                },
+                "required": ["name", "instructions"],
+            },
+            risk_level="L1",
+            handler=_tool_upsert_skill,
+        ),
+        ToolSpec(
+            name="list_agent_skills",
+            description="查看当前已学会的所有个人专属技能 SOP 及版本号。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_list_skills,
+        ),
+        ToolSpec(
+            name="record_self_reflection",
+            description="记录一条自我反思教训或发现的系统能力缺口，避免未来重复犯错。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "trigger_summary": {"type": "string"},
+                    "root_cause": {"type": "string"},
+                    "lesson": {"type": "string", "description": "下次如何改进的具体规则"},
+                    "capability_gap": {"type": "string", "description": "若发现缺失的工具或数据源，在此说明"},
+                },
+                "required": ["lesson"],
+            },
+            risk_level="L0",
+            handler=_tool_record_reflection,
+        ),
+        ToolSpec(
+            name="run_python_analysis",
+            description="在受控 Python 沙箱中执行定量计算与数据分析（支持 math/statistics/datetime/decimal/collections/json/re，可通过 data 传入数据并把结果赋给 result 变量或 print 输出）。凡涉及投资盈亏/仓位占比/复利/相关性统计/多组数字对比，必须用此工具精确计算而非心算！",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string", "description": "要执行的 Python 代码"},
+                    "data": {"description": "可选传入脚本的 JSON 数据，脚本中直接用变量 data 读取"},
+                },
+                "required": ["code"],
+            },
+            risk_level="L0",
+            handler=_tool_run_python,
+        ),
+        ToolSpec(
+            name="trigger_self_evolution",
+            description="立即执行一次完整的自我进化整理：合并冗余记忆、将反思升级为技能 SOP 并审计能力缺口。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_trigger_evolution,
+        ),
     ]
 }
 
@@ -920,10 +1033,16 @@ async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
         await autonomous.delete_watch_source(uid, int(undo["source_id"]))
     elif kind == "delete_invest_thesis":
         await invest.delete_thesis(uid, int(undo["thesis_id"]))
+    elif kind == "delete_skill":
+        await evolution.delete_skill(uid, int(undo["skill_id"]))
     else:
         raise ValueError("该操作不支持自动撤销")
 
     async with get_db() as db:
         await db.execute("UPDATE pending_actions SET status = 'undone' WHERE id = ? AND uid = ?", (action_id, uid))
         await db.commit()
+    try:
+        await evolution.reflect_on_undo(uid, row["summary"], row["tool_name"])
+    except Exception:
+        pass
     return {"id": action_id, "status": "undone", "summary": "已撤销：" + row["summary"]}

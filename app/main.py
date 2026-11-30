@@ -12,7 +12,7 @@ from app.autonomous import proactive_heartbeat_loop
 from app.config import WEB_DIR, is_https_enabled
 from app.db import get_db, init_db
 from app.llm import llm_router
-from app.routes import auth, channels, chat, health, invest, knowledge, memory, proactive, settings, study
+from app.routes import auth, channels, chat, evolution, health, invest, knowledge, memory, proactive, settings, study
 
 
 @asynccontextmanager
@@ -56,6 +56,7 @@ async def security_headers(request: Request, call_next) -> Response:
 app.include_router(auth.router)
 app.include_router(chat.router)
 app.include_router(proactive.router)
+app.include_router(evolution.router)
 app.include_router(knowledge.router)
 app.include_router(study.router)
 app.include_router(invest.router)

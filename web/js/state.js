@@ -12,8 +12,9 @@ export const store = {
   wsTab: 'proactive', // proactive | knowledge | study | invest | health | memory | settings
   mobilePane: 'chat', // chat | workspace
   sidebarOpen: false,
-  // V2 数据
+  // V2/V3 数据
   proactive: { tasks: [], watch_sources: [], scheduled_jobs: [], notifications: [], unread_count: 0 },
+  evolution: { skills: [], reflections: [], runs: [] },
   docs: [],
   searchHits: null,
   study: { goals: [], due_cards: [], cards: [] },

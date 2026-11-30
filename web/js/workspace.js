@@ -21,8 +21,10 @@ function fmtTime(ts) {
 export function renderWorkspaceHTML() {
   const unread = store.proactive?.unread_count || 0;
   const dueStudy = store.study?.due_cards?.length || 0;
+  const skillCount = (store.evolution?.skills || []).filter((s) => s.enabled).length;
   const tabs = [
     ['proactive', `主动${unread ? `(${unread})` : ''}`],
+    ['evolution', `进化${skillCount ? `(${skillCount})` : ''}`],
     ['knowledge', '知识'],
     ['study', `学习${dueStudy ? `(${dueStudy})` : ''}`],
     ['invest', '投资'],
@@ -33,6 +35,7 @@ export function renderWorkspaceHTML() {
 
   let content = '';
   if (store.wsTab === 'proactive') content = renderProactivePane();
+  else if (store.wsTab === 'evolution') content = renderEvolutionPane();
   else if (store.wsTab === 'knowledge') content = renderKnowledgePane();
   else if (store.wsTab === 'study') content = renderStudyPane();
   else if (store.wsTab === 'invest') content = renderInvestPane();
@@ -45,6 +48,93 @@ export function renderWorkspaceHTML() {
       ${tabs.map(([k, label]) => `<button type="button" class="${store.wsTab === k ? 'on' : ''}" data-ws-tab="${k}">${label}</button>`).join('')}
     </div>
     <div class="ws-body">${content}</div>
+  `;
+}
+
+/* ==================== 1.5 自我进化面板（V3） ==================== */
+function renderEvolutionPane() {
+  const ev = store.evolution || { skills: [], reflections: [], runs: [] };
+  const activeRefs = (ev.reflections || []).filter((r) => r.status === 'active');
+  return `
+    <div class="row">
+      <h3>自我进化引擎</h3>
+      <button type="button" class="btn sm primary" id="runEvolutionNow">🧬 立即自我整理</button>
+    </div>
+    <p class="sub">智能体从你的纠正、撤销和工具异常中自动沉淀 SOP 技能与错题教训，也可每晚定时自我整理并审计能力缺口。</p>
+
+    <div class="grid2">
+      <div class="stat-box"><div class="sub">已掌握技能 SOP</div><div class="stat-val">${ev.skills.length}</div></div>
+      <div class="stat-box"><div class="sub">待吸收反思教训</div><div class="stat-val">${activeRefs.length}</div></div>
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">动态技能库（Playbooks）</strong>
+        <button type="button" class="btn sm" id="openNewSkill">＋ 自定义技能</button>
+      </div>
+      ${
+        ev.skills.length
+          ? ev.skills
+              .map(
+                (s) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(s.name)} <span class="badge">v${s.version}</span></span>
+                    <span class="badge ${s.enabled ? '' : 'warn'}">${s.auto_evolved ? '自动进化' : '手动'} · ${s.enabled ? '启用' : '停用'}</span>
+                  </div>
+                  <div class="sub" style="font-size:12px;margin-top:3px">触发：${esc(s.trigger_hint || '全局')} · 已复用 ${s.use_count} 次</div>
+                  <p class="sub" style="margin-top:6px;white-space:pre-wrap">${esc(s.instructions.slice(0, 220))}${s.instructions.length > 220 ? '…' : ''}</p>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-edit-skill="${s.id}">编辑</button>
+                    <button type="button" class="btn sm" data-toggle-skill="${s.id}" data-enabled="${s.enabled ? 1 : 0}">${s.enabled ? '停用' : '启用'}</button>
+                    ${s.version > 1 ? `<button type="button" class="btn sm" data-rollback-skill="${s.id}">回滚上版</button>` : ''}
+                    <button type="button" class="btn sm danger" data-del-skill="${s.id}">删</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">尚无技能 SOP。在飞书或网页里教它一次你的做事标准（例如“以后查持仓先按涨跌幅排序，只展开异动超 3% 的”），它就会自动沉淀成专属技能！</div>'
+      }
+    </div>
+
+    <div class="stack">
+      <strong style="font-size:13px">反思错题本 & 能力缺口（${ev.reflections.length}）</strong>
+      ${
+        ev.reflections.length
+          ? ev.reflections
+              .slice(0, 10)
+              .map(
+                (r) => `<div class="card" style="${r.status === 'active' ? 'border-left:3px solid #c98c2b' : 'opacity:0.7'}">
+                  <div class="row">
+                    <span class="badge ${r.status === 'active' ? 'warn' : ''}">${esc(r.source_type)} · ${r.status === 'active' ? '生效中' : r.status === 'applied' ? '已吸收' : '已忽略'}</span>
+                    <span class="sub" style="font-size:11px">${fmtTime(r.created_at)}</span>
+                  </div>
+                  <p style="margin-top:6px;font-size:13px"><strong>教训：</strong>${esc(r.lesson)}</p>
+                  ${r.capability_gap ? `<div class="sub" style="font-size:12px;color:var(--danger);margin-top:4px">能力缺口：${esc(r.capability_gap)}</div>` : ''}
+                  ${r.status === 'active' ? `<div class="wrap" style="margin-top:6px"><button type="button" class="btn sm" data-dismiss-ref="${r.id}">忽略此条</button></div>` : ''}
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">暂无反思记录。当出现工具异常、用户撤销或纠正时会自动记录。</div>'
+      }
+    </div>
+
+    ${
+      ev.runs.length
+        ? `<div class="stack">
+            <strong style="font-size:13px">自我进化日志</strong>
+            ${ev.runs
+              .slice(0, 5)
+              .map(
+                (run) => `<div class="card">
+                  <div class="row"><span class="badge">${run.run_type === 'scheduled' ? '夜间自动' : '手动触发'}</span><span class="sub" style="font-size:11px">${fmtTime(run.created_at)}</span></div>
+                  <p class="sub" style="margin-top:4px">${esc(run.summary)}</p>
+                  <div class="sub" style="font-size:12px;margin-top:4px">记忆提纯 ${run.memories_merged} · 技能升级 ${run.skills_updated} · 缺口 ${run.gaps_found}</div>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
   `;
 }
 
@@ -659,14 +749,16 @@ export function openNewJobModal(onDone) {
       <label>任务类型</label>
       <select id="jobType">
         <option value="briefing">每日晨报与个人守望巡检</option>
+        <option value="self_evolution">夜间睡眠期自我进化整理</option>
         <option value="deep_research">定时专题深度调研</option>
       </select>
       <label>执行周期（标准 5 段 Cron：分 时 日 月 周）</label>
       <input id="jobCron" required value="30 7 * * *" />
       <div class="wrap">
         <button type="button" class="btn sm" data-set-cron="30 7 * * *">每天 07:30</button>
+        <button type="button" class="btn sm" data-set-cron="10 15 * * 1-5">交易日 15:10</button>
+        <button type="button" class="btn sm" data-set-cron="30 23 * * *">每晚 23:30</button>
         <button type="button" class="btn sm" data-set-cron="0 20 * * 0">每周日 20:00</button>
-        <button type="button" class="btn sm" data-set-cron="0 9 * * 1-5">工作日 09:00</button>
       </div>
       <label>附加关注说明（选填）</label>
       <textarea id="jobPrompt" placeholder="例如：重点关注 AI Agent 新进展与孩子健康复查提醒"></textarea>
@@ -1121,6 +1213,40 @@ export function openNewMemoryModal(onSaved) {
       closeModal();
       toast('长期记忆已添加');
       await onSaved();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewSkillModal(skill = null, onDone) {
+  openModal(
+    skill ? `编辑技能《${skill.name}》` : '新建个人专属技能 SOP',
+    `<form id="skillForm" class="stack">
+      <label>技能名称</label>
+      <input id="skName" required maxlength="80" value="${esc(skill?.name || '')}" ${skill ? 'readonly' : ''} placeholder="例如：A股持仓复盘SOP / 飞书简洁排版规范" />
+      <label>触发关键词（填“全局”则每轮自动生效）</label>
+      <input id="skHint" maxlength="200" value="${esc(skill?.trigger_hint || '全局')}" placeholder="例如：股票 持仓 复盘，或 全局" />
+      <label>执行步骤与输出规范</label>
+      <textarea id="skInst" required style="min-height:150px" placeholder="写清楚希望助理遇到此类任务时的标准动作、工具调用顺序和回答格式…">${esc(skill?.instructions || '')}</textarea>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存技能</button></div>
+    </form>`
+  );
+  document.getElementById('skillForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/evolution/skills', {
+        method: 'POST',
+        body: {
+          name: document.getElementById('skName').value,
+          trigger_hint: document.getElementById('skHint').value,
+          instructions: document.getElementById('skInst').value,
+          change_note: skill ? '手动修订' : '手动新建',
+        },
+      });
+      closeModal();
+      toast('个人技能 SOP 已保存');
+      await onDone();
     } catch (err) {
       toast(err.message);
     }

@@ -8,7 +8,7 @@ import secrets
 import time
 from typing import Any
 
-from app import market, memory, rag, search
+from app import evolution, market, memory, rag, search
 from app.channels import feishu
 from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
@@ -224,7 +224,7 @@ async def start_background_task(
 ) -> dict[str, Any]:
     task_id = "task_" + secrets.token_urlsafe(8)
     now = int(time.time())
-    t_type = task_type if task_type in ("deep_research", "briefing", "custom_goal") else "deep_research"
+    t_type = task_type if task_type in ("deep_research", "briefing", "custom_goal", "self_evolution") else "deep_research"
     async with get_db() as db:
         await db.execute(
             """
@@ -239,6 +239,28 @@ async def start_background_task(
         try:
             if t_type == "briefing":
                 await _execute_briefing(task_id, uid, goal, llm_router, notify_feishu)
+            elif t_type == "self_evolution":
+                run = await evolution.run_self_evolution(uid, llm_router, run_type="scheduled")
+                body = (
+                    f"{run['summary']}\n\n"
+                    f"- 记忆提纯/合并：{run['memories_merged']} 条\n"
+                    f"- 技能 SOP 进化：{run['skills_updated']} 项\n"
+                    f"- 能力缺口发现：{run['gaps_found']} 项"
+                )
+                if run.get("capability_gaps"):
+                    body += "\n\n**待补齐能力缺口**\n" + "\n".join(f"- {g}" for g in run["capability_gaps"])
+                await _update_task(
+                    task_id,
+                    status="completed",
+                    progress_pct=100,
+                    steps=[{"label": "睡眠期自我进化完成", "detail": run["summary"], "at": int(time.time())}],
+                    result_markdown=body,
+                    finished=True,
+                )
+                if notify_feishu or run["skills_updated"] > 0 or run["gaps_found"] > 0:
+                    await create_notification(
+                        uid, "合家 AI · 自我进化报告", body, kind="evolution", link_tab="evolution", push_feishu=notify_feishu, feishu_color="turquoise"
+                    )
             else:
                 await _execute_deep_research(task_id, uid, title, goal, llm_router, notify_feishu)
         except Exception as exc:
@@ -663,7 +685,7 @@ async def create_scheduled_job(
     clean_name = name.strip()[:80]
     if not clean_name:
         raise ValueError("定时任务名称不能为空")
-    j_type = job_type if job_type in ("briefing", "deep_research", "custom_goal") else "briefing"
+    j_type = job_type if job_type in ("briefing", "deep_research", "custom_goal", "self_evolution") else "briefing"
     valid_cron = validate_cron(cron_expr)
     now = int(time.time())
     next_run = compute_next_run(valid_cron, after_ts=now)

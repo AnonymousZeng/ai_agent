@@ -15,6 +15,7 @@ import {
   openNewMemoryModal,
   openNewNoteModal,
   openNewProfileModal,
+  openNewSkillModal,
   openNewThesisModal,
   openNewWatchModal,
   openQuizCardModal,
@@ -89,9 +90,10 @@ async function loadAllData() {
 }
 
 async function refreshWorkspace() {
-  const [proactive, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
+  const [proactive, evolution, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes] =
     await Promise.all([
       api('/proactive/overview'),
+      api('/evolution/overview'),
       api('/knowledge/docs'),
       api('/study/overview'),
       api('/invest/theses'),
@@ -105,6 +107,7 @@ async function refreshWorkspace() {
       api('/channels/feishu'),
     ]);
   store.proactive = proactive;
+  store.evolution = evolution;
   store.docs = docsRes.docs || [];
   store.study = studyRes;
   store.invest = investRes;
@@ -430,6 +433,46 @@ document.addEventListener('click', async (e) => {
   }
   if (target.dataset.delJob) { await api(`/proactive/jobs/${target.dataset.delJob}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
   if (target.dataset.delWatch) { await api(`/proactive/watch/${target.dataset.delWatch}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+
+  // 自我进化面板事件
+  if (target.id === 'runEvolutionNow') {
+    target.disabled = true;
+    target.textContent = '整理中…';
+    try {
+      const { run } = await api('/evolution/run', { method: 'POST' });
+      toast(run.summary || '自我进化整理完成');
+      await refreshWorkspace();
+      renderAll();
+    } catch (err) { toast(err.message); target.disabled = false; target.textContent = '🧬 立即自我整理'; }
+    return;
+  }
+  if (target.id === 'openNewSkill') { openNewSkillModal(null, async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.dataset.editSkill) {
+    const sk = (store.evolution?.skills || []).find((s) => s.id === Number(target.dataset.editSkill));
+    if (sk) openNewSkillModal(sk, async () => { await refreshWorkspace(); renderWorkspaceOnly(); });
+    return;
+  }
+  if (target.dataset.toggleSkill) {
+    await api(`/evolution/skills/${target.dataset.toggleSkill}/toggle`, { method: 'PUT', body: { enabled: target.dataset.enabled !== '1' } });
+    await refreshWorkspace(); renderAll(); return;
+  }
+  if (target.dataset.rollbackSkill) {
+    try {
+      await api(`/evolution/skills/${target.dataset.rollbackSkill}/rollback`, { method: 'POST', body: {} });
+      toast('已回滚到上一版本');
+      await refreshWorkspace(); renderWorkspaceOnly();
+    } catch (err) { toast(err.message); }
+    return;
+  }
+  if (target.dataset.delSkill) {
+    if (!confirm('确认删除这项技能 SOP？')) return;
+    await api(`/evolution/skills/${target.dataset.delSkill}`, { method: 'DELETE' });
+    await refreshWorkspace(); renderAll(); return;
+  }
+  if (target.dataset.dismissRef) {
+    await api(`/evolution/reflections/${target.dataset.dismissRef}`, { method: 'PUT', body: { status: 'dismissed' } });
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
 
   // 知识库事件
   if (target.dataset.openDoc) { await openDocPreview(Number(target.dataset.openDoc)); return; }

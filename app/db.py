@@ -351,6 +351,59 @@ CREATE TABLE IF NOT EXISTS channel_configs (
     updated_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_channel_uid_type ON channel_configs(uid, channel_type);
+
+CREATE TABLE IF NOT EXISTS agent_skills (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    trigger_hint TEXT NOT NULL DEFAULT '',
+    instructions TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    auto_evolved INTEGER NOT NULL DEFAULT 0,
+    use_count INTEGER NOT NULL DEFAULT 0,
+    last_used_at INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(uid, name)
+);
+CREATE INDEX IF NOT EXISTS idx_agent_skills_uid ON agent_skills(uid, enabled, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS skill_revisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    skill_id INTEGER NOT NULL REFERENCES agent_skills(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    instructions TEXT NOT NULL,
+    change_note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_skill_revisions_skill ON skill_revisions(skill_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS agent_reflections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    source_type TEXT NOT NULL DEFAULT 'tool_error',
+    trigger_summary TEXT NOT NULL,
+    root_cause TEXT NOT NULL DEFAULT '',
+    lesson TEXT NOT NULL,
+    capability_gap TEXT NOT NULL DEFAULT '',
+    applied_skill_id INTEGER REFERENCES agent_skills(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_reflections_uid ON agent_reflections(uid, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS evolution_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    run_type TEXT NOT NULL DEFAULT 'manual',
+    summary TEXT NOT NULL,
+    memories_merged INTEGER NOT NULL DEFAULT 0,
+    skills_updated INTEGER NOT NULL DEFAULT 0,
+    gaps_found INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_evolution_runs_uid ON evolution_runs(uid, created_at DESC);
 """
 
 
