@@ -163,16 +163,20 @@ async def _get_tenant_access_token(app_id: str, app_secret: str) -> str:
 
 
 async def reply_feishu_message(uid: int, message_id: str, text: str) -> bool:
-    """使用飞书自建应用 API 回复单聊/群聊消息。"""
+    """使用飞书自建应用 API 回复单聊/群聊消息（支持交互式 Markdown 卡片）。"""
     cfg = await get_feishu_config(uid, include_secrets=True)
     if not cfg.get("app_id") or not cfg.get("app_secret"):
         return False
     token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
+    card = build_feishu_card("合家 AI", text, color="green", footer="合家 AI · 飞书双向助理")
     async with httpx.AsyncClient(timeout=12.0) as client:
         resp = await client.post(
             f"{FEISHU_API}/im/v1/messages/{message_id}/reply",
             headers={"Authorization": f"Bearer {token}"},
-            json={"msg_type": "text", "content": json.dumps({"text": text[:3500]}, ensure_ascii=False)},
+            json={"msg_type": "interactive", "content": json.dumps(card, ensure_ascii=False)},
         )
         resp.raise_for_status()
+        data = resp.json()
+        if data.get("code", 0) != 0:
+            raise RuntimeError(f"飞书回复失败（code={data.get('code')}）：{data.get('msg')}")
     return True

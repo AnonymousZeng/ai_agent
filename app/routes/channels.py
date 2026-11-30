@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import logging
+import re
 import time
+from collections import deque
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -16,6 +20,9 @@ from app.db import get_db
 from app.llm import llm_router
 
 router = APIRouter(prefix="/api/channels", tags=["channels"])
+logger = logging.getLogger("hejia.feishu")
+_SEEN_IDS: deque[str] = deque(maxlen=256)
+_MENTION_RE = re.compile(r"@_user_\d+\s*")
 
 
 class FeishuConfigPayload(BaseModel):
@@ -92,51 +99,64 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
 
     uid, uname = owner["id"], owner["name"]
     cfg = await feishu.get_feishu_config(uid, include_secrets=True)
-    if not cfg.get("verification_token") or token != cfg["verification_token"]:
+    expected_token = cfg.get("verification_token") or ""
+    if not expected_token or not hmac.compare_digest(token, expected_token):
+        logger.warning("Feishu webhook 403: verification_token_set=%s", bool(expected_token))
         raise HTTPException(status_code=403, detail="Feishu verification token mismatch")
 
     msg = (body.get("event") or {}).get("message") or {}
     message_id = msg.get("message_id", "")
+    dedup_key = header.get("event_id") or message_id
+    if dedup_key:
+        if dedup_key in _SEEN_IDS:
+            return {"ok": True, "duplicate": True}
+        _SEEN_IDS.append(dedup_key)
+
     if msg.get("message_type") != "text":
         return {"ok": True}
     try:
-        text = json.loads(msg.get("content") or "{}").get("text", "").strip()
+        raw_text = json.loads(msg.get("content") or "{}").get("text", "")
+        text = _MENTION_RE.sub("", raw_text).strip()
     except ValueError:
         text = ""
     if not text:
         return {"ok": True}
 
     async def _handle_feishu_turn():
-        now = int(time.time())
-        async with get_db() as db:
-            cur = await db.execute(
-                "SELECT id FROM chat_sessions WHERE uid = ? AND title = '飞书对话' ORDER BY id DESC LIMIT 1",
-                (uid,),
-            )
-            row = await cur.fetchone()
-            if row:
-                sid = row["id"]
-            else:
-                cur2 = await db.execute(
-                    "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, '飞书对话', '', ?, ?)",
-                    (uid, now, now),
+        try:
+            now = int(time.time())
+            async with get_db() as db:
+                cur = await db.execute(
+                    "SELECT id FROM chat_sessions WHERE uid = ? AND title = '飞书对话' ORDER BY id DESC LIMIT 1",
+                    (uid,),
                 )
-                sid = cur2.lastrowid
-                await db.commit()
+                row = await cur.fetchone()
+                if row:
+                    sid = row["id"]
+                else:
+                    cur2 = await db.execute(
+                        "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, '飞书对话', '', ?, ?)",
+                        (uid, now, now),
+                    )
+                    sid = cur2.lastrowid
+                    await db.commit()
 
-        final_reply = ""
-        async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong"):
-            if ev.get("type") == "done":
-                final_reply = ev.get("content") or ""
-        if final_reply:
-            replied = False
-            if message_id:
-                try:
-                    replied = await feishu.reply_feishu_message(uid, message_id, final_reply)
-                except Exception:
-                    replied = False
-            if not replied:
-                await feishu.send_feishu_card(uid, "合家 AI 回复", final_reply, color="green")
+            final_reply = ""
+            async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong"):
+                if ev.get("type") == "done":
+                    final_reply = ev.get("content") or ""
+            if final_reply:
+                replied = False
+                if message_id:
+                    try:
+                        replied = await feishu.reply_feishu_message(uid, message_id, final_reply)
+                    except Exception as exc:
+                        logger.error("Feishu reply_feishu_message failed: %s", exc)
+                        replied = False
+                if not replied:
+                    await feishu.send_feishu_card(uid, "合家 AI 回复", final_reply, color="green")
+        except Exception as exc:
+            logger.exception("Feishu background turn failed: %s", exc)
 
     asyncio.create_task(_handle_feishu_turn())
     return {"ok": True}
