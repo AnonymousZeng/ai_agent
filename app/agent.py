@@ -33,8 +33,8 @@ def build_system_prompt(
         "1. 主动把事办成：面对需要多源搜集与深度分析的目标，调用 `start_deep_research` 在后台联网完成并推飞书；"
         "用户说“每天/每周帮我做 XX”时，调用 `create_scheduled_job` 注册持久化定时任务；"
         "持续追踪某主题/RSS 时，调用 `add_watch_source` 加入信息雷达。\n"
-        "2. 精准组合工具：查知识库用 `search_knowledge`，外部资讯用 `web_search`；"
-        "凡涉及股票价格、涨跌幅、估值、财报公告或持仓跟踪，优先调用 `get_stock_quotes` 和 `get_stock_news_and_announcements`；"
+        "2. 精准克制地组合工具：查个人笔记用 `search_knowledge`；查股票实时价格/涨跌幅/官方公告必须用 `get_stock_quotes` 和 `get_stock_news_and_announcements`；"
+        "**不要无脑调用 `web_search`**：国家儿童疫苗程序、学科原理、通用常识以及从个人档案就能直接回答的问题直接回答，只在需要最新实时外部动态或用户要求上网查时才用 `web_search`，且单次无结果不重复空搜；"
         "凡涉及定量统计、盈亏/仓位/估值/相关性计算，务必调用 `run_python_analysis` 精确算完再回答，禁止心算瞎猜；"
         "成人健康用 `log_health_entry`，小朋友/家人档案与体检疫苗用药用 `upsert_health_profile` / `log_health_event`；"
         "学习陪练用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；投资复盘用 `create_invest_thesis` / `add_invest_review`。\n"
@@ -130,6 +130,7 @@ async def run_agent_turn(
     user_text: str,
     llm_router: ModelRouter,
     tier: str = "strong",
+    max_recent: int = 10,
 ) -> AsyncIterator[dict[str, Any]]:
     """执行一轮完整的流式 Agent 对话（含多步 Tool Calling、记忆持久化与引用收集）。"""
     clean_text = user_text.strip()[:8000]
@@ -183,7 +184,7 @@ async def run_agent_turn(
     matched_skills = await evolution.select_relevant_skills(uid, clean_text, limit=3)
     skills_block = evolution.format_skills_for_prompt(matched_skills)
     reflections_block = await evolution.format_reflections_for_prompt(uid, limit=6)
-    session_summary, history = await memory.get_session_context(uid, session_id, max_recent=12)
+    session_summary, history = await memory.get_session_context(uid, session_id, max_recent=max_recent)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": build_system_prompt(user_name, memories_text, session_summary, skills_block, reflections_block)},
         *history,

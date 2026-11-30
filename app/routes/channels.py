@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import hmac
 import json
 import logging
@@ -23,6 +24,35 @@ router = APIRouter(prefix="/api/channels", tags=["channels"])
 logger = logging.getLogger("hejia.feishu")
 _SEEN_IDS: deque[str] = deque(maxlen=256)
 _MENTION_RE = re.compile(r"@_user_\d+\s*")
+_NEW_SESSION_RE = re.compile(r"^(?:/new|/reset|新对话|开启新对话|清空上下文)$", re.I)
+FEISHU_IDLE_SPLIT_SEC = 7200  # 飞书超过 2 小时无对话或跨自然日自动开新会话
+
+
+async def _resolve_feishu_session(uid: int, force_new: bool = False) -> tuple[int, bool]:
+    """按静默 2 小时 / 跨自然日自动切分飞书会话，避免不同话题长期堆在同一上下文消耗 Token。"""
+    now = int(time.time())
+    today = dt.date.fromtimestamp(now)
+    label = "飞书 · " + dt.datetime.fromtimestamp(now).strftime("%m-%d %H:%M")
+
+    async with get_db() as db:
+        if not force_new:
+            cur = await db.execute(
+                "SELECT id, updated_at FROM chat_sessions WHERE uid = ? AND title LIKE '飞书%' ORDER BY updated_at DESC, id DESC LIMIT 1",
+                (uid,),
+            )
+            row = await cur.fetchone()
+            if row:
+                last_ts = int(row["updated_at"] or 0)
+                if dt.date.fromtimestamp(last_ts) == today and (now - last_ts) <= FEISHU_IDLE_SPLIT_SEC:
+                    return row["id"], False
+
+        cur2 = await db.execute(
+            "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, ?, '', ?, ?)",
+            (uid, label, now, now),
+        )
+        sid = cur2.lastrowid
+        await db.commit()
+    return sid, True
 
 
 class FeishuConfigPayload(BaseModel):
@@ -122,39 +152,32 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
     if not text:
         return {"ok": True}
 
+    async def _reply_text(reply_body: str) -> None:
+        replied = False
+        if message_id:
+            try:
+                replied = await feishu.reply_feishu_message(uid, message_id, reply_body)
+            except Exception as exc:
+                logger.error("Feishu reply_feishu_message failed: %s", exc)
+                replied = False
+        if not replied:
+            await feishu.send_feishu_card(uid, "合家 AI 回复", reply_body, color="green")
+
     async def _handle_feishu_turn():
         try:
-            now = int(time.time())
-            async with get_db() as db:
-                cur = await db.execute(
-                    "SELECT id FROM chat_sessions WHERE uid = ? AND title = '飞书对话' ORDER BY id DESC LIMIT 1",
-                    (uid,),
-                )
-                row = await cur.fetchone()
-                if row:
-                    sid = row["id"]
-                else:
-                    cur2 = await db.execute(
-                        "INSERT INTO chat_sessions(uid, title, summary, created_at, updated_at) VALUES (?, '飞书对话', '', ?, ?)",
-                        (uid, now, now),
-                    )
-                    sid = cur2.lastrowid
-                    await db.commit()
+            # 快捷指令：/new 或 新对话 立即开启干净上下文（零模型 Token 消耗）
+            if _NEW_SESSION_RE.match(text):
+                await _resolve_feishu_session(uid, force_new=True)
+                await _reply_text("已开启全新对话窗口（短期上下文已清空；你的长期记忆、家人健康档案、知识库与技能 SOP 全部保留）。")
+                return
 
+            sid, _created = await _resolve_feishu_session(uid, force_new=False)
             final_reply = ""
-            async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong"):
+            async for ev in run_agent_turn(uid, uname, sid, text, llm_router, tier="strong", max_recent=8):
                 if ev.get("type") == "done":
                     final_reply = ev.get("content") or ""
             if final_reply:
-                replied = False
-                if message_id:
-                    try:
-                        replied = await feishu.reply_feishu_message(uid, message_id, final_reply)
-                    except Exception as exc:
-                        logger.error("Feishu reply_feishu_message failed: %s", exc)
-                        replied = False
-                if not replied:
-                    await feishu.send_feishu_card(uid, "合家 AI 回复", final_reply, color="green")
+                await _reply_text(final_reply)
         except Exception as exc:
             logger.exception("Feishu background turn failed: %s", exc)
 

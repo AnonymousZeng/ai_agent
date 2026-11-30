@@ -498,7 +498,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             name="web_search",
-            description="实时联网搜索最新资讯、权威医学/育儿指南或技术文档（查股票实时行情与公告请优先用专用行情工具）。",
+            description="仅在需要实时外部新闻、近期政策变化或用户明确要求上网查询时使用。常规成熟知识（如国家免疫规划疫苗表、通用概念、基础医学/金融原理）和股票行情（请用 get_stock_quotes）禁止无脑调用此工具；单次搜索无有效结果时不要重复重试。",
             parameters={
                 "type": "object",
                 "properties": {"query": {"type": "string"}, "count": {"type": "integer"}},

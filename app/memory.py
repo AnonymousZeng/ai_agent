@@ -124,7 +124,12 @@ async def format_memories_for_prompt(uid: int, max_items: int = 20) -> str:
     return "\n".join(lines)
 
 
-async def get_session_context(uid: int, session_id: int, max_recent: int = 12) -> tuple[str, list[dict[str, str]]]:
+async def get_session_context(
+    uid: int,
+    session_id: int,
+    max_recent: int = 10,
+    max_history_chars: int = 1000,
+) -> tuple[str, list[dict[str, str]]]:
     async with get_db() as db:
         cur = await db.execute(
             "SELECT summary FROM chat_sessions WHERE id = ? AND uid = ?",
@@ -141,7 +146,16 @@ async def get_session_context(uid: int, session_id: int, max_recent: int = 12) -
             (session_id, uid, max_recent),
         )
         rows = list(reversed(await cur2.fetchall()))
-    return summary, [{"role": r["role"], "content": r["content"]} for r in rows]
+
+    messages: list[dict[str, str]] = []
+    last_idx = len(rows) - 1
+    for idx, r in enumerate(rows):
+        content = r["content"] or ""
+        # 保留当前最新一条用户消息全文；更早的超长历史回复做截断以节省 Token
+        if idx < last_idx and len(content) > max_history_chars:
+            content = content[:max_history_chars].rstrip() + "\n…（前文较长已自动压缩，完整内容保存在历史记录中）"
+        messages.append({"role": r["role"], "content": content})
+    return summary, messages
 
 
 async def maybe_compact_session_summary(uid: int, session_id: int, llm_router: Any) -> None:

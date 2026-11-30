@@ -138,3 +138,41 @@ async def test_self_evolution_merges_memory_and_evolves_skill(authed_client: htt
     assert any(s["name"] == "飞书清晰排版规范" for s in ov["skills"])
     assert any(r["id"] == ref["id"] and r["status"] == "applied" for r in ov["reflections"])
     assert len(ov["runs"]) == 1
+
+
+async def test_context_truncation_and_feishu_session_split(authed_client: httpx.AsyncClient):
+    from app.routes.channels import _resolve_feishu_session
+
+    async with db.get_db() as conn:
+        uid = (await (await conn.execute("SELECT id FROM users LIMIT 1")).fetchone())[0]
+
+    # 1. 验证飞书会话在 2 小时内复用、超过 2 小时自动开新会话
+    sid1, created1 = await _resolve_feishu_session(uid)
+    assert created1 is True
+    sid2, created2 = await _resolve_feishu_session(uid)
+    assert sid2 == sid1 and created2 is False
+
+    # 模拟 3 小时前活跃 -> 自动切新会话
+    async with db.get_db() as conn:
+        await conn.execute("UPDATE chat_sessions SET updated_at = updated_at - 10800 WHERE id = ?", (sid1,))
+        await conn.commit()
+    sid3, created3 = await _resolve_feishu_session(uid)
+    assert created3 is True and sid3 != sid1
+
+    # 2. 验证历史超长回复被截断，而当前最新消息完整保留
+    long_old = "A" * 2500
+    long_cur = "B" * 1800
+    async with db.get_db() as conn:
+        await conn.execute(
+            "INSERT INTO chat_messages(session_id, uid, role, content, created_at) VALUES (?, ?, 'assistant', ?, 1)",
+            (sid3, uid, long_old),
+        )
+        await conn.execute(
+            "INSERT INTO chat_messages(session_id, uid, role, content, created_at) VALUES (?, ?, 'user', ?, 2)",
+            (sid3, uid, long_cur),
+        )
+        await conn.commit()
+    _, msgs = await memory.get_session_context(uid, sid3, max_recent=8, max_history_chars=500)
+    assert len(msgs) == 2
+    assert len(msgs[0]["content"]) < 600 and "已自动压缩" in msgs[0]["content"]
+    assert msgs[1]["content"] == long_cur
