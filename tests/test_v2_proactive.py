@@ -9,10 +9,23 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from app import autonomous, db, search
+from app import autonomous, db, market, search
 from app.channels import feishu
 from app.llm import llm_router
 from app.main import app
+
+
+def test_tencent_quote_parser_and_aliases():
+    assert market._normalize_code_guess("古汉医药") == "sz000590"
+    assert market._normalize_code_guess("君正股份") == "sh601216"
+    assert market._normalize_code_guess("002050") == "sz002050"
+    sample = 'v_sz002050="51~三花智控~002050~35.05~33.48~33.50~537354~312612~224666~' + "~".join(["0"] * 21) + '~20261130104542~1.57~4.69~35.20~33.40~0~0~185000~1.45~38.2~0~0~0~0~1200.5~1310.8~6.4";'
+    parsed = market.parse_tencent_quote_line(sample)
+    assert parsed is not None
+    assert parsed["name"] == "三花智控"
+    assert parsed["price"] == 35.05
+    assert parsed["change_pct"] == 4.69
+    assert parsed["turnover_yi"] == 18.5
 
 
 @pytest.fixture

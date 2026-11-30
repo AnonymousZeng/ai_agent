@@ -28,6 +28,7 @@ def build_system_prompt(user_name: str, memories_text: str, session_summary: str
         "用户说“每天/每周帮我做 XX”时，主动调用 `create_scheduled_job` 注册成持久化定时任务；"
         "用户提到想持续追踪某主题/标的/RSS 时，调用 `add_watch_source` 加入信息雷达。\n"
         "2. 积极组合多步工具：查知识库用 `search_knowledge`，查最新外部资讯用 `web_search`；"
+        "凡涉及股票价格、涨跌幅、估值、财报公告或持仓跟踪，务必优先调用 `get_stock_quotes` 和 `get_stock_news_and_announcements` 获取真实秒级数据与官方公告；"
         "用户提到本人睡眠/精力/习惯用 `log_health_entry`，提到小朋友或家人的基础档案/体检/疫苗/发烧用药/复查用 `upsert_health_profile` 或 `log_health_event`（务必提取 `next_due_date` 复查日期以自动提醒）；"
         "涉及学习目标/刷题复习用 `create_study_goal` / `get_due_study_cards` / `submit_study_answer`；"
         "涉及投资逻辑与复盘用 `create_invest_thesis` / `add_invest_review`。\n"

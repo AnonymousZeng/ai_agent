@@ -131,11 +131,18 @@ async def _search_free_fallback(query: str, count: int) -> list[dict[str, str]]:
                     a = li.select_one("h2 a")
                     if not a or not a.get("href", "").startswith(("http://", "https://")):
                         continue
+                    href = a["href"]
+                    title_txt = a.get_text(" ", strip=True)[:140]
+                    # 过滤低质单字/百科释义词条
+                    if "baike.baidu.com" in href and len(title_txt) <= 8:
+                        continue
+                    if "zdic.net" in href or "dict.baidu.com" in href:
+                        continue
                     snippet_el = li.select_one(".b_caption p") or li.select_one("p")
                     results.append(
                         {
-                            "title": a.get_text(" ", strip=True)[:140],
-                            "url": a["href"],
+                            "title": title_txt,
+                            "url": href,
                             "snippet": (snippet_el.get_text(" ", strip=True) if snippet_el else "")[:360],
                             "source": "bing",
                         }

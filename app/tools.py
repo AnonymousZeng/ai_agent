@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
-from app import autonomous, memory, search
+from app import autonomous, market, memory, search
 from app.channels import feishu
 from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
@@ -81,6 +81,33 @@ async def _tool_web_search(uid: int, args: dict[str, Any], ctx: dict[str, Any]) 
     count = max(1, min(8, int(args.get("count") or 5)))
     hits = await search.web_search(query, count=count)
     return {"summary": f"联网搜索「{query[:24]}」返回 {len(hits)} 条结果", "data": {"results": hits}}
+
+
+async def _tool_get_stock_quotes(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    symbols = args.get("stocks") or []
+    if isinstance(symbols, str):
+        symbols = [s for s in symbols.replace("，", ",").split(",") if s.strip()]
+    res = await market.get_stock_quotes(list(symbols))
+    return {
+        "summary": f"已获取 {len(res['quotes'])} 只股票的实时行情",
+        "data": res,
+    }
+
+
+async def _tool_get_stock_news(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    stock = str(args.get("stock") or "").strip()
+    res = await market.get_stock_news_and_announcements(
+        stock,
+        news_limit=max(1, min(8, int(args.get("news_limit") or 4))),
+        ann_limit=max(1, min(8, int(args.get("ann_limit") or 4))),
+    )
+    if "error" in res:
+        return {"summary": res["error"], "data": res}
+    name = (res.get("quote") or {}).get("name") or stock
+    return {
+        "summary": f"已获取「{name}」实时行情、{len(res['news'])} 条新闻研报与 {len(res['announcements'])} 条官方公告",
+        "data": res,
+    }
 
 
 async def _tool_get_document(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
@@ -418,7 +445,7 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             name="web_search",
-            description="实时联网搜索最新资讯、权威医学/育儿指南、财报数据或技术文档。",
+            description="实时联网搜索最新资讯、权威医学/育儿指南或技术文档（查股票实时行情与公告请优先用专用行情工具）。",
             parameters={
                 "type": "object",
                 "properties": {"query": {"type": "string"}, "count": {"type": "integer"}},
@@ -426,6 +453,38 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             },
             risk_level="L0",
             handler=_tool_web_search,
+        ),
+        ToolSpec(
+            name="get_stock_quotes",
+            description="批量查询 A 股 / 港股 / 美股实时股价、涨跌幅、成交额、PE/PB 和总市值。只要用户询问持仓或个股行情，务必优先调用此工具！",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "stocks": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "股票名称或代码列表，例如 ['三花智控', '君正集团', '紫光股份', '000590', '北京文化']",
+                    }
+                },
+                "required": ["stocks"],
+            },
+            risk_level="L0",
+            handler=_tool_get_stock_quotes,
+        ),
+        ToolSpec(
+            name="get_stock_news_and_announcements",
+            description="查询单只 A 股 / 港股 / 美股的实时行情 + 最新券商研报/财经新闻 + 上市公司最新官方公告。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "stock": {"type": "string", "description": "股票名称或代码"},
+                    "news_limit": {"type": "integer"},
+                    "ann_limit": {"type": "integer"},
+                },
+                "required": ["stock"],
+            },
+            risk_level="L0",
+            handler=_tool_get_stock_news,
         ),
         ToolSpec(
             name="get_document_detail",

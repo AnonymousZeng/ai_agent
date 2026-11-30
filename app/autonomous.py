@@ -8,7 +8,7 @@ import secrets
 import time
 from typing import Any
 
-from app import memory, rag, search
+from app import market, memory, rag, search
 from app.channels import feishu
 from app.db import get_db
 from app.domains import health, invest, knowledge, profiles, study
@@ -471,18 +471,32 @@ async def _execute_briefing(
     add_step("巡检信息雷达", f"扫描 {len(sources)} 个关注源，获取 {len(radar_items)} 条最新动态")
     await _update_task(task_id, progress_pct=35, steps=steps)
 
-    # 2. 巡检个人 4 大守望信号（健康/儿童档案/学习到期/投资复盘）
-    health_rep, upcoming_ev, due_cards, due_invest, memories_txt = await asyncio.gather(
+    # 2. 巡检个人 4 大守望信号（健康/儿童档案/学习到期/投资复盘 + 持仓实时行情）
+    health_rep, upcoming_ev, due_cards, due_invest, active_theses, memories_txt = await asyncio.gather(
         health.health_analytics(uid, days=7),
         profiles.upcoming_health_events(uid, within_days=14),
         study.get_due_cards(uid, limit=5),
         invest.upcoming_invest_reviews(uid, within_days=7),
+        invest.list_theses(uid),
         memory.format_memories_for_prompt(uid, max_items=15),
     )
 
+    quote_lines: list[str] = []
+    tracked = [t for t in active_theses if t.get("status") != "closed"][:8]
+    if tracked:
+        try:
+            q_res = await market.get_stock_quotes([t["symbol"] or t["name"] for t in tracked])
+            for q in q_res.get("quotes", []):
+                sign = "+" if (q.get("change_pct") or 0) > 0 else ""
+                quote_lines.append(
+                    f"- {q['name']}({q['code']})：现价 {q['price']}（{sign}{q['change_pct']}%），成交额 {q['turnover_yi']}亿，PE {q['pe_ttm']}"
+                )
+        except Exception:
+            pass
+
     add_step(
         "扫描个人守望信号",
-        f"到期学习卡 {len(due_cards)} 张 · 临期健康/儿童事件 {len(upcoming_ev)} 项 · 临期投资复盘 {len(due_invest)} 项",
+        f"到期学习卡 {len(due_cards)} 张 · 临期健康/儿童事件 {len(upcoming_ev)} 项 · 临期投资复盘 {len(due_invest)} 项 · 实时行情 {len(quote_lines)} 只",
     )
     await _update_task(task_id, progress_pct=68, steps=steps)
 
@@ -505,10 +519,18 @@ async def _execute_briefing(
         for e in upcoming_ev
     ) or "（未来 14 天无临期体检/疫苗/复查安排）"
 
-    invest_block = "\n".join(
-        f"- {t['name']}({t['symbol']}) 预定复盘日：{t['target_review_date']}，失效条件：{t['invalidation_conditions'][:120]}"
-        for t in due_invest
-    ) or "（未来 7 天无临期投资复盘）"
+    invest_parts = []
+    if quote_lines:
+        invest_parts.append("实时行情：\n" + "\n".join(quote_lines))
+    if due_invest:
+        invest_parts.append(
+            "临期复盘：\n"
+            + "\n".join(
+                f"- {t['name']}({t['symbol']}) 预定复盘日：{t['target_review_date']}，失效条件：{t['invalidation_conditions'][:120]}"
+                for t in due_invest
+            )
+        )
+    invest_block = "\n".join(invest_parts) or "（暂无跟踪标的或临期投资复盘）"
 
     if await llm_router.has_chat_model():
         briefing_md = await llm_router.complete_text(
