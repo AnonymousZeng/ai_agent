@@ -421,6 +421,33 @@ h1, h2, h3, h4, p { margin: 0; }
   overflow-x: auto;
   scrollbar-width: none;
 }
+.ws-more-drawer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--paper);
+}
+.ws-more-pill {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--panel);
+  font-size: 12px;
+  color: var(--ink);
+}
+.ws-more-pill:hover { background: var(--panel-soft); }
+.ws-more-pill.on {
+  background: var(--green);
+  border-color: var(--green);
+  color: #fff;
+}
+.icon-btn.voice-on {
+  background: #f6dfdc;
+  color: var(--danger);
+  border-color: #dfaaa3;
+}
 .ws-tabs-scroll::-webkit-scrollbar { display: none; }
 .ws-tabs button {
   flex: none;

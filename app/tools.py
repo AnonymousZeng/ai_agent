@@ -574,6 +574,12 @@ async def _tool_complete_reminder(uid: int, args: dict[str, Any], ctx: dict[str,
     }
 
 
+async def _tool_setup_autopilot(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    b_time = str(args.get("briefing_time") or "08:00").strip()
+    res = await autonomous.setup_personal_autopilot(uid, briefing_time=b_time)
+    return {"summary": res["summary"], "data": res}
+
+
 async def _tool_enable_tool_domains(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     raw_domains = args.get("domains") or []
     if isinstance(raw_domains, str):
@@ -1165,6 +1171,18 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             handler=_tool_complete_reminder,
         ),
         ToolSpec(
+            name="setup_personal_autopilot",
+            description="一键开启个人主动守望套装：自动创建每日主动晨报定时任务（推飞书）与每周日深夜自动自我进化任务（自动去重）。当用户同意开启日常守望或说“帮我一键配好每日晨报”时调用。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "briefing_time": {"type": "string", "description": "每日晨报时间，格式 HH:MM（默认 08:00）"},
+                },
+            },
+            risk_level="L0",
+            handler=_tool_setup_autopilot,
+        ),
+        ToolSpec(
             name="enable_tool_domains",
             description="按需解锁更多专业领域工具组。如果当前可见工具缺少你需要的能力，调用此工具立即加载对应域：invest(股票行情/公告/持仓复盘)、health(睡眠/家人与小朋友健康疫苗体检)、study(学习目标/复习卡/抽考)、office(生成PPT/Word/Excel)、knowledge(笔记保存/网页抓取/文档删改)、proactive(每日晨报/信息雷达/发飞书)、evolution(记忆管理/技能列表/反思进化)。",
             parameters={
@@ -1237,6 +1255,7 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "send_feishu_notice",
         "list_reminders",
         "complete_reminder",
+        "setup_personal_autopilot",
     ),
     "evolution": (
         "list_personal_memories",
@@ -1274,6 +1293,7 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "proactive": (
         "晨报", "简报", "雷达", "订阅", "rss", "追踪", "关注源", "推送", "发飞书", "飞书群",
         "通知我", "巡检", "日报", "提醒", "待办", "日程", "todo", "闹钟", "完成了", "已完成", "截止",
+        "守望", "一键开启", "自动进化", "配好",
     ),
     "evolution": (
         "记忆", "忘了", "删记忆", "删除记忆", "技能", "sop", "进化", "反思", "错题", "规范",

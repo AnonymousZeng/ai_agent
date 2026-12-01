@@ -5,8 +5,9 @@ import { store } from './state.js';
 const TIER_META = {
   strong: ['深度思考（Strong）', '复杂规划、深度调研、投资与学习陪练（DeepSeek 推荐填 deepseek-chat）'],
   fast: ['快速处理（Fast）', '晨报摘要、记忆提炼、自动出题（留空自动复用 Strong）'],
-  vision: ['视觉多模态（Vision）', '可选：接入支持识图的模型'],
+  vision: ['视觉多模态（Vision）', '可选：接入支持识图的模型（如百炼 qwen-vl-max / Gemini / GPT-4o）'],
   embedding: ['向量检索（Embedding）', '可选：开启 FTS5 + 向量语义混合检索'],
+  audio: ['语音转文字（Audio）', '可选：飞书语音转写（如硅基流动免费 SenseVoiceSmall；留空自动尝试飞书原生免费语音识别）'],
 };
 
 const STATUS_MAP = { watching: '观察中', holding: '持有跟踪', closed: '已了结' };
@@ -20,23 +21,27 @@ function fmtTime(ts) {
 
 export function renderWorkspaceHTML() {
   const unread = store.proactive?.unread_count || 0;
+  const pendingRem = (store.proactive?.reminders || []).filter((r) => r.status === 'pending').length;
   const dueStudy = store.study?.due_cards?.length || 0;
   const skillCount = (store.evolution?.skills || []).filter((s) => s.enabled).length;
   const fileCount = (store.files || []).length;
-  const tabs = [
-    ['proactive', `主动${unread ? `(${unread})` : ''}`],
-    ['files', `文件${fileCount ? `(${fileCount})` : ''}`],
-    ['evolution', `进化${skillCount ? `(${skillCount})` : ''}`],
-    ['knowledge', '知识'],
-    ['study', `学习${dueStudy ? `(${dueStudy})` : ''}`],
-    ['invest', '投资'],
-    ['health', '健康'],
-    ['memory', '记忆'],
-    ['settings', '设置'],
+  const todayAlerts = pendingRem + dueStudy + (store.healthUpcoming?.length || 0);
+
+  const secondaryTabs = [
+    ['knowledge', '📚 知识'],
+    ['study', `🎓 学习${dueStudy ? `(${dueStudy})` : ''}`],
+    ['invest', '📈 投资'],
+    ['health', '🩺 健康'],
+    ['evolution', `🧬 进化${skillCount ? `(${skillCount})` : ''}`],
+    ['memory', '🧠 记忆'],
+    ['settings', '⚙️ 设置'],
   ];
+  const activeSec = secondaryTabs.find(([k]) => k === store.wsTab);
+  const moreLabel = activeSec ? `${activeSec[1].replace(/^[^\u4e00-\u9fa5A-Za-z]+/, '')} ▾` : '更多 ▾';
 
   let content = '';
-  if (store.wsTab === 'proactive') content = renderProactivePane();
+  if (store.wsTab === 'today') content = renderTodayPane();
+  else if (store.wsTab === 'proactive') content = renderProactivePane();
   else if (store.wsTab === 'files') content = renderFilesPane();
   else if (store.wsTab === 'evolution') content = renderEvolutionPane();
   else if (store.wsTab === 'knowledge') content = renderKnowledgePane();
@@ -47,10 +52,154 @@ export function renderWorkspaceHTML() {
   else content = renderSettingsPane();
 
   return `
-    <div class="ws-tabs ws-tabs-scroll">
-      ${tabs.map(([k, label]) => `<button type="button" class="${store.wsTab === k ? 'on' : ''}" data-ws-tab="${k}">${label}</button>`).join('')}
+    <div class="ws-tabs">
+      <button type="button" class="${store.wsTab === 'today' ? 'on' : ''}" data-ws-tab="today">今日${todayAlerts ? `(${todayAlerts})` : ''}</button>
+      <button type="button" class="${store.wsTab === 'proactive' ? 'on' : ''}" data-ws-tab="proactive">主动${unread ? `(${unread})` : ''}</button>
+      <button type="button" class="${store.wsTab === 'files' ? 'on' : ''}" data-ws-tab="files">文件${fileCount ? `(${fileCount})` : ''}</button>
+      <button type="button" class="${activeSec ? 'on' : ''}" id="toggleMoreTabs">${moreLabel}</button>
     </div>
+    ${
+      store.moreMenuOpen
+        ? `<div class="ws-more-drawer">
+            ${secondaryTabs
+              .map(
+                ([k, label]) =>
+                  `<button type="button" class="ws-more-pill ${store.wsTab === k ? 'on' : ''}" data-ws-tab="${k}">${label}</button>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
     <div class="ws-body">${content}</div>
+  `;
+}
+
+/* ==================== 0. 今日一屏总览首页（V8 私人秘书视图） ==================== */
+function renderTodayPane() {
+  const now = new Date();
+  const weekdays = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const dateLabel = `${now.getMonth() + 1}月${now.getDate()}日 ${weekdays[now.getDay()]}`;
+  const p = store.proactive || { tasks: [], scheduled_jobs: [], reminders: [], notifications: [] };
+  const pendingRems = (p.reminders || []).filter((r) => r.status === 'pending');
+  const dueCards = store.study?.due_cards || [];
+  const theses = store.invest?.theses || [];
+  const upcomingHealth = store.healthUpcoming || [];
+  const profiles = store.healthProfiles || [];
+  const hasBriefingJob = (p.scheduled_jobs || []).some((j) => j.job_type === 'briefing' && j.enabled);
+  const feishuOn = store.feishuConfig?.enabled && store.feishuConfig?.webhook_url;
+  const recentFiles = (store.files || []).slice(0, 2);
+
+  return `
+    <div class="row">
+      <h3>今日总览 · ${dateLabel}</h3>
+      <span class="badge ${feishuOn ? '' : 'warn'}">${feishuOn ? '飞书在线' : '未配飞书'}</span>
+    </div>
+
+    ${
+      !hasBriefingJob
+        ? `<div class="card stack" style="border-left:4px solid var(--green);background:#f2f6ef">
+            <strong>✨ 还没开启每天主动守望？</strong>
+            <p class="sub">一点即可开启每日 08:00 飞书晨报（待办+疫苗+持仓+抽考）与每周日深夜自动自我进化，告别手动配置。</p>
+            <div class="wrap">
+              <button type="button" class="btn sm primary" id="enableAutopilotBtn">一键开启自动守望</button>
+              <button type="button" class="btn sm" id="runBriefingNow">先试发一份晨报</button>
+            </div>
+          </div>`
+        : `<div class="wrap">
+            <button type="button" class="btn sm primary" id="runBriefingNow">⚡ 立即生成今日晨报</button>
+            <button type="button" class="btn sm" id="openNewReminder">＋ 设个提醒</button>
+            <button type="button" class="btn sm" data-ws-tab="settings">⚙️ 设置</button>
+          </div>`
+    }
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">⏰ 待办与提醒（${pendingRems.length}）</strong>
+        <button type="button" class="btn sm" id="openNewReminder">＋ 新建</button>
+      </div>
+      ${
+        pendingRems.length
+          ? pendingRems
+              .slice(0, 4)
+              .map(
+                (r) => `<div class="card row">
+                  <div style="min-width:0">
+                    <div class="card-title">${esc(r.title)}</div>
+                    <div class="sub" style="font-size:12px">${r.overdue ? '<span class="badge err">已逾期</span> ' : ''}${esc(r.due_label)}</div>
+                  </div>
+                  <button type="button" class="btn sm" data-toggle-rem="${r.id}" data-done="1">✓ 完成</button>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">今天暂无待办提醒。直接发文字或点 🎤 说话：“明天下午 3 点提醒我带果果打疫苗”。</div>'
+      }
+    </div>
+
+    <div class="grid2">
+      <div class="card stack" style="cursor:pointer" data-ws-tab="study">
+        <div class="sub">🎓 到期学习抽考</div>
+        <div class="stat-val">${dueCards.length} <span style="font-size:13px;font-weight:500">张</span></div>
+        <div class="sub" style="font-size:12px">${dueCards.length ? '点此开始 1 分钟抽考 →' : '今日已全部复习完'}</div>
+      </div>
+      <div class="card stack" style="cursor:pointer" data-ws-tab="invest">
+        <div class="sub">📈 持仓研究档案</div>
+        <div class="stat-val">${theses.length} <span style="font-size:13px;font-weight:500">只</span></div>
+        <div class="sub" style="font-size:12px">${theses.length ? '点此查看逻辑与复盘 →' : '对话一句即可自动建档'}</div>
+      </div>
+    </div>
+
+    ${
+      theses.length === 0
+        ? `<div class="card row">
+            <span class="sub">聊过的持仓还没建结构化档案</span>
+            <button type="button" class="btn sm" data-prompt="帮我把我长期记忆里提到的持仓股票自动建立投资研究档案（写入结构化投资档案并查一下当前实时行情），建好后告诉我">💬 一键对话建档</button>
+          </div>`
+        : ''
+    }
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">🩺 家人健康守望（${profiles.length} 人）</strong>
+        <button type="button" class="btn sm" data-ws-tab="health">查看档案</button>
+      </div>
+      ${
+        upcomingHealth.length
+          ? upcomingHealth
+              .slice(0, 3)
+              .map(
+                (e) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(e.profile_name)} · ${esc(e.title)}</span>
+                    <span class="badge warn">${esc(e.next_due_date)}</span>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : `<div class="card row">
+              <span class="sub">近 14 天暂无已登记的临期复查/疫苗提醒</span>
+              <button type="button" class="btn sm" data-prompt="检查一下我家小朋友档案，告诉我接下来 1~2 个月需要关注哪些疫苗或儿保节点，并帮我设好提醒">查疫苗节点</button>
+            </div>`
+      }
+    </div>
+
+    ${
+      recentFiles.length
+        ? `<div class="stack">
+            <div class="row">
+              <strong style="font-size:13px">📎 最近交付文件</strong>
+              <button type="button" class="btn sm" data-ws-tab="files">全部文件</button>
+            </div>
+            ${recentFiles
+              .map(
+                (f) => `<div class="card row">
+                  <span class="card-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.title)}</span>
+                  <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none;flex:none">⬇ 下载</a>
+                </div>`
+              )
+              .join('')}
+          </div>`
+        : ''
+    }
   `;
 }
 

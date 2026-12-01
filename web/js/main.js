@@ -25,6 +25,7 @@ import {
 
 document.getElementById('modalClose').onclick = closeModal;
 let pollTimer = null;
+let speechRec = null;
 
 async function boot() {
   try {
@@ -195,10 +196,10 @@ function renderAll() {
       <section class="workspace ${store.mobilePane !== 'workspace' ? 'mobile-hidden' : ''}" id="workspace">${renderWorkspaceHTML()}</section>
       <nav class="mobile-nav">
         <button type="button" class="${store.mobilePane === 'chat' ? 'on' : ''}" data-mob="chat">对话</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'proactive' ? 'on' : ''}" data-mob="proactive">主动${unread ? `(${unread})` : ''}</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'study' ? 'on' : ''}" data-mob="study">学习</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'today' ? 'on' : ''}" data-mob="today">今日${unread ? `(${unread})` : ''}</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'files' ? 'on' : ''}" data-mob="files">文件</button>
         <button type="button" class="${store.mobilePane === 'workspace' && store.wsTab === 'health' ? 'on' : ''}" data-mob="health">健康</button>
-        <button type="button" class="${store.mobilePane === 'workspace' && !['proactive', 'study', 'health'].includes(store.wsTab) ? 'on' : ''}" data-mob="settings">工作台</button>
+        <button type="button" class="${store.mobilePane === 'workspace' && !['today', 'files', 'health'].includes(store.wsTab) ? 'on' : ''}" data-mob="proactive">工作台</button>
       </nav>
     </div>
   `;
@@ -288,6 +289,68 @@ function bindChatEvents() {
     clearAttBtn.onclick = () => {
       store.pendingAttachment = null;
       renderChatOnly();
+    };
+  }
+  const voiceBtn = document.getElementById('chatVoiceBtn');
+  if (voiceBtn) {
+    voiceBtn.onclick = () => {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        toast('当前浏览器不支持原生语音识别（推荐使用 Chrome / Edge / Safari，或直接在飞书发语音）');
+        return;
+      }
+      if (store.voiceListening && speechRec) {
+        try { speechRec.stop(); } catch {}
+        store.voiceListening = false;
+        renderChatOnly();
+        return;
+      }
+      const rec = new SR();
+      rec.lang = 'zh-CN';
+      rec.interimResults = true;
+      rec.continuous = false;
+      speechRec = rec;
+      const inp = document.getElementById('chatInput');
+      const baseText = inp ? inp.value : '';
+      store.voiceListening = true;
+      renderChatOnly();
+      toast('正在聆听中文语音，说完停顿或再点 ⏹ 即可…');
+
+      rec.onresult = (ev) => {
+        let spoken = '';
+        for (let i = 0; i < ev.results.length; i += 1) {
+          spoken += ev.results[i][0]?.transcript || '';
+        }
+        const curInp = document.getElementById('chatInput');
+        if (curInp) {
+          curInp.value = (baseText ? baseText + ' ' : '') + spoken;
+        }
+      };
+      rec.onerror = (ev) => {
+        store.voiceListening = false;
+        speechRec = null;
+        renderChatOnly();
+        if (ev.error !== 'aborted') toast(`语音输入异常：${ev.error}`);
+      };
+      rec.onend = () => {
+        store.voiceListening = false;
+        speechRec = null;
+        const curInp = document.getElementById('chatInput');
+        const val = curInp ? curInp.value : '';
+        renderChatOnly();
+        const nextInp = document.getElementById('chatInput');
+        if (nextInp && val) {
+          nextInp.value = val;
+          nextInp.focus();
+        }
+      };
+      try {
+        rec.start();
+      } catch (err) {
+        store.voiceListening = false;
+        toast(err.message || '无法启动麦克风');
+        renderChatOnly();
+      }
     };
   }
 }
@@ -406,7 +469,7 @@ function bindEvents() {
 }
 
 document.addEventListener('click', async (e) => {
-  const target = e.target.closest('button, [data-select-sess]');
+  const target = e.target.closest('button, [data-select-sess], [data-ws-tab]');
   if (!target) return;
 
   // 会话管理
@@ -434,8 +497,9 @@ document.addEventListener('click', async (e) => {
   }
   if (target.dataset.tier) { store.tier = target.dataset.tier; renderChatOnly(); return; }
   if (target.dataset.prompt) { sendChatMessage(target.dataset.prompt, hooks); return; }
-  if (target.dataset.jumpWs) { store.wsTab = target.dataset.jumpWs; store.mobilePane = 'workspace'; renderAll(); return; }
-  if (target.dataset.wsTab) { store.wsTab = target.dataset.wsTab; renderAll(); return; }
+  if (target.id === 'toggleMoreTabs') { store.moreMenuOpen = !store.moreMenuOpen; renderWorkspaceOnly(); return; }
+  if (target.dataset.jumpWs) { store.wsTab = target.dataset.jumpWs; store.moreMenuOpen = false; store.mobilePane = 'workspace'; renderAll(); return; }
+  if (target.dataset.wsTab) { store.wsTab = target.dataset.wsTab; store.moreMenuOpen = false; renderAll(); return; }
   if (target.dataset.mob) {
     const m = target.dataset.mob;
     if (m === 'chat') store.mobilePane = 'chat';
@@ -463,6 +527,16 @@ document.addEventListener('click', async (e) => {
     await refreshWorkspace(); renderWorkspaceOnly(); return;
   }
   if (target.dataset.delRem) { await api(`/proactive/reminders/${target.dataset.delRem}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.id === 'enableAutopilotBtn') {
+    target.disabled = true;
+    try {
+      const res = await api('/proactive/autopilot', { method: 'POST', body: { briefing_time: '08:00' } });
+      toast(res.autopilot?.summary || '已开启自动守望');
+      await refreshWorkspace();
+      renderAll();
+    } catch (err) { toast(err.message); target.disabled = false; }
+    return;
+  }
   if (target.id === 'enableWeeklyEvolution') {
     await api('/proactive/jobs', {
       method: 'POST',

@@ -330,16 +330,84 @@ async def feishu_event_callback(request: Request) -> dict[str, Any]:
 
         asyncio.create_task(_handle_feishu_media())
         return {"ok": True}
+    elif msg_type == "audio":
+        try:
+            audio_meta = json.loads(raw_content)
+        except ValueError:
+            audio_meta = {}
+        file_key = audio_meta.get("file_key")
+        if not file_key or not message_id:
+            return {"ok": True}
+
+        async def _handle_feishu_audio():
+            try:
+                asyncio.create_task(feishu.add_feishu_reaction(uid, message_id, "THINKING"))
+                raw_bytes, ctype = await feishu.download_feishu_message_resource(
+                    uid, message_id, file_key, resource_type="file"
+                )
+                recognized = ""
+                asr_errors: list[str] = []
+                if await llm_router.has_audio_model():
+                    try:
+                        recognized = await llm_router.transcribe_audio(raw_bytes, filename="feishu_voice.ogg", mime_type=ctype)
+                    except Exception as exc:
+                        asr_errors.append(str(exc))
+                if not recognized:
+                    try:
+                        recognized = await feishu.recognize_feishu_speech(uid, raw_bytes)
+                    except Exception as exc:
+                        asr_errors.append(str(exc))
+                if not recognized:
+                    err_hint = asr_errors[-1][:140] if asr_errors else "尚未开启语音识别"
+                    await _reply_text(
+                        "已收到你的语音，但暂时还无法转文字。\n\n"
+                        "**两种 1 分钟开启方式（任选其一）**：\n"
+                        "1. **零成本（推荐）**：在飞书开放平台给「个人助手」应用开通 `语音识别 (speech_to_text)` 权限并发布版本即可；\n"
+                        "2. **模型转写**：在网页「设置 → 语音转文字（Audio）」填入免费/兼容模型（如硅基流动 `FunAudioLLM/SenseVoiceSmall`）。\n\n"
+                        f"（本次诊断：{err_hint}）"
+                    )
+                    return
+
+                sid, _created = await _resolve_feishu_session(uid, force_new=False)
+                final_reply = ""
+                created_files: list[dict[str, Any]] = []
+                turn_actions: list[dict[str, Any]] = []
+                chat_msg_id: int | None = None
+                async for ev in run_agent_turn(uid, uname, sid, recognized, llm_router, tier="strong", max_recent=8):
+                    if ev.get("type") == "done":
+                        final_reply = ev.get("content") or ""
+                        created_files = ev.get("files") or []
+                        turn_actions = ev.get("actions") or []
+                        chat_msg_id = ev.get("message_id")
+                body_out = f"> 🎤 语音识别：{recognized}\n\n{final_reply or '已处理完成。'}"
+                await _reply_text(body_out, actions=turn_actions, chat_msg_id=chat_msg_id)
+                if created_files and message_id:
+                    for f_item in created_files[:3]:
+                        rec = await artifacts.get_file_record(uid, f_item["id"])
+                        if rec:
+                            try:
+                                await feishu.reply_feishu_file(uid, message_id, rec["file_path"], rec["filename"], rec["file_type"])
+                            except Exception:
+                                pass
+            except Exception as exc:
+                logger.warning("Feishu audio handling failed: %s", exc)
+                try:
+                    await _reply_text(f"处理语音消息时遇到问题：{str(exc)[:200]}")
+                except Exception:
+                    pass
+
+        asyncio.create_task(_handle_feishu_audio())
+        return {"ok": True}
     else:
-        # 对语音/视频等暂未接入的媒体类型给出友好说明，不再静默吞掉
-        type_label = {"audio": "语音", "media": "视频", "sticker": "表情包"}.get(
+        # 对视频等暂未接入的媒体类型给出友好说明，不再静默吞掉
+        type_label = {"media": "视频", "sticker": "表情包"}.get(
             msg_type, f"「{msg_type or '未知类型'}」消息"
         )
         if msg_type != "sticker":
             async def _reply_unsupported():
                 try:
                     await _reply_text(
-                        f"已收到你发的{type_label}，目前支持**文字、富文本、网页链接、PDF/Word/Excel/PPT 文件以及图片**（图片需配置视觉模型）。"
+                        f"已收到你发的{type_label}，目前支持**文字、语音、富文本、网页链接、PDF/Word/Excel/PPT 文件以及图片**。"
                     )
                 except Exception as exc:
                     logger.warning("Feishu unsupported-type reply failed: %s", exc)

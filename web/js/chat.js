@@ -49,10 +49,11 @@ export function renderChatHTML() {
       <form class="composer" id="chatForm">
         <input type="file" id="chatFileInput" accept=".pdf,.docx,.xlsx,.pptx,.txt,.md,.csv,.json,image/*" style="display:none" />
         <button type="button" class="icon-btn" id="chatAttachBtn" title="上传 PDF / Word / Excel / PPT / 图片进行解析" ${store.streaming ? 'disabled' : ''}>📎</button>
+        <button type="button" class="icon-btn ${store.voiceListening ? 'voice-on' : ''}" id="chatVoiceBtn" title="${store.voiceListening ? '点击停止语音输入' : '中文语音输入（浏览器原生，免费免配置）'}" ${store.streaming ? 'disabled' : ''}>${store.voiceListening ? '⏹' : '🎤'}</button>
         <textarea id="chatInput" rows="1" placeholder="${
           store.pendingAttachment
             ? '输入你对这份附件的处理要求（留空直接发送则自动提炼核心要点）…'
-            : '直接派活：设提醒、调研、做 PPT/表格、上传 PDF/图片或复盘投资…（Enter 发送）'
+            : '直接派活：语音说话、设提醒、调研、做 PPT/表格、上传 PDF 或复盘投资…（Enter 发送）'
         }" ${store.streaming ? 'disabled' : ''}></textarea>
         <button type="submit" class="btn primary" ${store.streaming ? 'disabled' : ''}>${store.streaming ? '执行中…' : '发送'}</button>
       </form>

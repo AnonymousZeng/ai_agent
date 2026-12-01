@@ -1,11 +1,14 @@
 """飞书通道：交互卡片主动推送（Webhook + 可选签名）与自建应用事件回调双向对话。"""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import re
+import secrets
+import shutil
 import time
 from typing import Any
 from urllib.parse import urlsplit
@@ -439,6 +442,67 @@ async def download_feishu_message_resource(
             raise RuntimeError(f"飞书附件下载失败（HTTP {resp.status_code}，请确认应用已开通读取消息资源权限）：{err_txt}")
         ctype = resp.headers.get("content-type", "application/octet-stream").split(";")[0].strip()
         return resp.content, ctype
+
+
+async def recognize_feishu_speech(uid: int, audio_bytes: bytes) -> str:
+    """使用飞书原生免费语音识别 API（speech_to_text/v1/speech/file_recognize）将语音转为中文。
+    需容器内存在 ffmpeg（将飞书 opus 转为 16kHz 单声道 PCM）且飞书应用开通 speech_to_text 权限。
+    """
+    cfg = await get_feishu_config(uid, include_secrets=True)
+    if not cfg.get("app_id") or not cfg.get("app_secret"):
+        raise RuntimeError("未配置飞书自建应用凭证")
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("运行环境缺少 ffmpeg，无法转码飞书语音")
+
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        "pipe:0",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        "16000",
+        "-ac",
+        "1",
+        "pipe:1",
+        stdin=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    pcm_bytes, stderr_bytes = await asyncio.wait_for(proc.communicate(input=audio_bytes), timeout=20.0)
+    if proc.returncode != 0 or not pcm_bytes:
+        err = stderr_bytes.decode("utf-8", errors="replace")[:160]
+        raise RuntimeError(f"语音转码失败：{err or '音频内容为空'}")
+
+    token = await _get_tenant_access_token(cfg["app_id"], cfg["app_secret"])
+    payload = {
+        "speech": {"speech": base64.b64encode(pcm_bytes).decode("ascii")},
+        "config": {
+            "file_id": secrets.token_hex(8),
+            "format": "pcm",
+            "engine_type": "16k_auto",
+        },
+    }
+    async with httpx.AsyncClient(timeout=25.0) as client:
+        resp = await client.post(
+            f"{FEISHU_API}/speech_to_text/v1/speech/file_recognize",
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"飞书语音识别接口返回 HTTP {resp.status_code}：{resp.text[:160]}")
+        data = resp.json()
+        if data.get("code", 0) != 0:
+            raise RuntimeError(f"飞书语音识别失败（code={data.get('code')}）：{data.get('msg')}")
+        text = ((data.get("data") or {}).get("recognition_text") or "").strip()
+        if not text:
+            raise RuntimeError("未从语音中识别出清晰文字")
+        return text
 
 
 async def reply_feishu_file(uid: int, message_id: str, file_path: str, filename: str, file_type: str = "stream") -> bool:

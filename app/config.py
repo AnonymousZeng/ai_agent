@@ -48,6 +48,12 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
         "default_fast": "qwen2.5:7b",
         "default_embedding": "nomic-embed-text",
     },
+    "硅基流动（开源/免费语音）": {
+        "base_url": "https://api.siliconflow.cn/v1",
+        "default_strong": "deepseek-ai/DeepSeek-V3",
+        "default_fast": "Qwen/Qwen2.5-7B-Instruct",
+        "default_embedding": "BAAI/bge-m3",
+    },
     "自定义兼容接口": {
         "base_url": "",
         "default_strong": "",
@@ -56,7 +62,7 @@ PROVIDER_PRESETS: dict[str, dict[str, str]] = {
     },
 }
 
-MODEL_TIERS = ("strong", "fast", "vision", "embedding")
+MODEL_TIERS = ("strong", "fast", "vision", "embedding", "audio")
 
 
 def get_data_dir() -> Path:

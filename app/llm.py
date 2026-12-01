@@ -57,6 +57,7 @@ class ModelRouter:
         "fast": ("fast", "strong"),
         "vision": ("vision", "strong", "fast"),
         "embedding": ("embedding",),
+        "audio": ("audio",),
     }
 
     async def load_profiles(self) -> dict[str, dict[str, Any]]:
@@ -85,6 +86,48 @@ class ModelRouter:
     async def has_vision_model(self) -> bool:
         profiles = await self.load_profiles()
         return "vision" in profiles
+
+    async def has_audio_model(self) -> bool:
+        profiles = await self.load_profiles()
+        return "audio" in profiles
+
+    async def transcribe_audio(
+        self,
+        audio_bytes: bytes,
+        filename: str = "voice.ogg",
+        mime_type: str = "audio/ogg",
+        timeout: float = 40.0,
+    ) -> str:
+        """调用 OpenAI 兼容 /audio/transcriptions 接口将语音转为中文文本（支持硅基流动 SenseVoiceSmall / Whisper / Groq）。"""
+        profiles = await self.load_profiles()
+        profile = profiles.get("audio")
+        if not profile:
+            raise LLMError("尚未配置语音转文字（audio）模型档位", 400)
+        headers: dict[str, str] = {}
+        if profile.get("api_key"):
+            headers["Authorization"] = f"Bearer {profile['api_key']}"
+        try:
+            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+                resp = await client.post(
+                    self._endpoint(profile, "/audio/transcriptions"),
+                    headers=headers,
+                    data={"model": profile["model"], "language": "zh"},
+                    files={"file": (filename, audio_bytes, mime_type or "audio/ogg")},
+                )
+            if resp.status_code >= 400:
+                detail = resp.text[:240].strip()
+                raise LLMError(f"语音转写接口返回 HTTP {resp.status_code}：{detail}", 502)
+            data = resp.json()
+            text = (data.get("text") or "").strip()
+            if not text:
+                raise LLMError("语音中未识别到清晰文字内容", 422)
+            return text
+        except LLMError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise LLMError("语音转写超时，请稍后重试", 504) from exc
+        except Exception as exc:
+            raise LLMError(f"语音转写失败：{exc}", 502) from exc
 
     async def analyze_image(
         self,

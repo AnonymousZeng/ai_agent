@@ -52,6 +52,10 @@ class ToggleReminderPayload(BaseModel):
     done: bool = True
 
 
+class AutopilotPayload(BaseModel):
+    briefing_time: str = Field(default="08:00", max_length=10)
+
+
 @router.get("/overview")
 async def proactive_overview(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     tasks = await autonomous.list_tasks(user["id"], limit=20)
@@ -195,3 +199,13 @@ async def delete_reminder_route(reminder_id: int, user: dict[str, Any] = Depends
     if not await reminders.delete_reminder(user["id"], reminder_id):
         raise HTTPException(status_code=404, detail="提醒事项不存在")
     return {"ok": True}
+
+
+@router.post("/autopilot")
+async def setup_autopilot_route(
+    payload: AutopilotPayload | None = None,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    b_time = payload.briefing_time if payload else "08:00"
+    res = await autonomous.setup_personal_autopilot(user["id"], briefing_time=b_time)
+    return {"autopilot": res}

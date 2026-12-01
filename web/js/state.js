@@ -9,7 +9,9 @@ export const store = {
   messages: [],
   streaming: false,
   tier: 'strong',
-  wsTab: 'proactive', // proactive | knowledge | study | invest | health | memory | settings
+  wsTab: 'today', // today | proactive | files | knowledge | study | invest | health | evolution | memory | settings
+  moreMenuOpen: false,
+  voiceListening: false,
   mobilePane: 'chat', // chat | workspace
   sidebarOpen: false,
   // V2/V3/V4 数据

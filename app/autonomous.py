@@ -846,6 +846,50 @@ async def delete_scheduled_job(uid: int, job_id: int) -> bool:
         return cur.rowcount > 0
 
 
+async def setup_personal_autopilot(uid: int, briefing_time: str = "08:00") -> dict[str, Any]:
+    """懒人一键开启个人主动守望：自动配置每日晨报（推飞书）与每周日深夜自动自我进化（幂等去重）。"""
+    hour, minute = 8, 0
+    parts = (briefing_time or "08:00").strip().split(":")
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        hour = max(0, min(23, int(parts[0])))
+        minute = max(0, min(59, int(parts[1])))
+
+    existing = await list_scheduled_jobs(uid)
+    has_briefing = any(j["job_type"] == "briefing" and j["enabled"] for j in existing)
+    has_evo = any(j["job_type"] == "self_evolution" and j["enabled"] for j in existing)
+
+    created: list[dict[str, Any]] = []
+    if not has_briefing:
+        created.append(
+            await create_scheduled_job(
+                uid=uid,
+                name=f"每日主动晨报（{hour:02d}:{minute:02d}）",
+                job_type="briefing",
+                cron_expr=f"{minute} {hour} * * *",
+                prompt="汇总今日待办提醒、家人与小朋友临期健康安排、到期学习抽考、持仓实时行情与信息雷达精选",
+                notify_feishu=True,
+            )
+        )
+    if not has_evo:
+        created.append(
+            await create_scheduled_job(
+                uid=uid,
+                name="每周日深夜自动自我进化",
+                job_type="self_evolution",
+                cron_expr="0 23 * * 0",
+                prompt="定期巩固长期记忆、将反思错题升级为可复用技能 SOP 并审计能力缺口",
+                notify_feishu=False,
+            )
+        )
+
+    if created:
+        names = "、".join(j["name"] for j in created)
+        summary = f"已一键开启主动守望：{names}"
+    else:
+        summary = "每日主动晨报与每周自动自我进化均已处于开启状态，无需重复配置。"
+    return {"created": created, "already_active": not bool(created), "summary": summary}
+
+
 async def run_due_scheduled_jobs(llm_router: ModelRouter, now_ts: int | None = None) -> int:
     """扫描所有到期的定时主动任务并派发执行（防止重复触发）。"""
     now = now_ts or int(time.time())
