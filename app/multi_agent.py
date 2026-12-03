@@ -82,7 +82,7 @@ async def _run_specialist_worker(
             final_text = turn_text.strip()
             break
         messages.append({"role": "assistant", "content": turn_text or "", "tool_calls": turn_calls})
-        for tc in turn_calls[:4]:
+        for tc in turn_calls:
             fn = tc.get("function") or {}
             tname = fn.get("name", "")
             try:
@@ -91,7 +91,10 @@ async def _run_specialist_worker(
                     args = {}
             except ValueError:
                 args = {}
-            res_obj, _ = await execute_tool_with_policy(uid, None, tname, args, ctx)
+            try:
+                res_obj, _ = await execute_tool_with_policy(uid, None, tname, args, ctx)
+            except Exception as exc:
+                res_obj = {"error": str(exc)}
             used_tools.append(tname)
             messages.append(
                 {
@@ -141,7 +144,10 @@ async def execute_multi_agent_project(
     if study_goals:
         snapshot_parts.append("学习目标：" + "、".join(g["title"] for g in study_goals[:5]))
     if h_profiles:
-        snapshot_parts.append("家庭健康档案：" + "、".join(p["name"] for p in h_profiles[:5]))
+        rel_map = {"self": "本人", "child": "小朋友", "partner": "伴侣", "parent": "长辈", "other": "家人"}
+        snapshot_parts.append(
+            "家庭健康档案：" + "、".join(f"{p['name']}({rel_map.get(p.get('relation', ''), '家人')})" for p in h_profiles[:5])
+        )
     context_snapshot = "\n".join(snapshot_parts)
 
     # ---------- Stage 1: Planner Agent ----------
@@ -338,12 +344,14 @@ async def execute_multi_agent_project(
                     timeout=45.0,
                 )
                 if spec.get("slides"):
+                    g_low = goal.lower()
+                    ppt_theme = "business" if ("business" in g_low or "商务" in goal) else ("minimal" if "极简" in goal else "forest")
                     created_file = await artifacts.create_ppt(
                         uid=uid,
                         title=title,
                         subtitle=str(spec.get("subtitle") or "多 Agent 深度协同交付"),
                         slides=spec["slides"],
-                        theme="forest",
+                        theme=ppt_theme,
                     )
             elif deliverable_type == "html":
                 spec = await llm_router.complete_json(

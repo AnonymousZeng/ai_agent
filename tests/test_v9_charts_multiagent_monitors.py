@@ -152,7 +152,22 @@ async def test_multi_agent_plan_parallel_verify_and_repair(authed_client: httpx.
             }
 
         async def stream_chat(self, messages, tools=None, tier="strong", timeout=90.0, temperature=0.5):
-            yield {"type": "assistant_turn", "content": "专家完成子任务调研：三花智控 PE 约 28 倍，行业均值 32 倍。", "tool_calls": []}
+            # 模拟模型一次性并发返回 5 个 tool_calls，验证不会截断导致 HTTP 400 tool_call_id 缺失
+            has_tool_reply = any(m.get("role") == "tool" for m in messages)
+            if not has_tool_reply:
+                five_calls = [
+                    {
+                        "id": f"call_batch_{i}",
+                        "type": "function",
+                        "function": {"name": "list_invest_theses", "arguments": "{}"},
+                    }
+                    for i in range(5)
+                ]
+                yield {"type": "assistant_turn", "content": "", "tool_calls": five_calls}
+            else:
+                tool_ids = [m.get("tool_call_id") for m in messages if m.get("role") == "tool"]
+                assert len(tool_ids) == 5
+                yield {"type": "assistant_turn", "content": "专家完成子任务调研：三花智控 PE 约 28 倍，行业均值 32 倍。", "tool_calls": []}
 
         async def complete_text(self, messages, tier="fast", timeout=35.0, temperature=0.4, uid=None):
             return "### 核心结论\n1. 核心标的估值具备性价比。\n2. 已通过独立质检补齐行业龙头对比。"
