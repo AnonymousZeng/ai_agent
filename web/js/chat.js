@@ -90,7 +90,10 @@ function renderMessageHTML(msg) {
         .map(
           (f) => `<div class="action-card">
             <span>📎 ${esc(f.filename || f.title || '生成文件')}</span>
-            <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((f.file_type || '').toUpperCase())}</a>
+            <span class="wrap">
+              ${f.preview_url ? `<a class="btn sm primary" href="${esc(f.preview_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">👁 在线预览</a>` : ''}
+              <a class="btn sm ${f.preview_url ? '' : 'primary'}" href="${esc(f.download_url)}" download="${esc(f.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((f.file_type || '').toUpperCase())}</a>
+            </span>
           </div>`
         )
         .join('')}</div>`
@@ -129,12 +132,15 @@ function renderActionCardHTML(a) {
     </div>`;
   }
   if (a.risk_level === 'L1' && a.status === 'applied') {
+    const pvBtn = a.file?.preview_url
+      ? `<a class="btn sm primary" href="${esc(a.file.preview_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">👁 在线预览</a>`
+      : '';
     const dlBtn = a.file?.download_url
-      ? `<a class="btn sm primary" href="${esc(a.file.download_url)}" download="${esc(a.file.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((a.file.file_type || '').toUpperCase())}</a>`
+      ? `<a class="btn sm ${pvBtn ? '' : 'primary'}" href="${esc(a.file.download_url)}" download="${esc(a.file.filename || '')}" style="text-decoration:none">⬇ 下载 ${esc((a.file.file_type || '').toUpperCase())}</a>`
       : '';
     return `<div class="action-card">
       <span>${esc(a.summary)}</span>
-      <span class="wrap">${dlBtn}<button type="button" class="btn sm" data-undo-act="${esc(a.id)}">撤销</button></span>
+      <span class="wrap">${pvBtn}${dlBtn}<button type="button" class="btn sm" data-undo-act="${esc(a.id)}">撤销</button></span>
     </div>`;
   }
   const tag = a.status === 'undone' ? '已撤销' : a.status === 'cancelled' ? '已取消' : '已确认';

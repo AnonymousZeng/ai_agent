@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from app import autonomous
 from app.auth import get_current_user
-from app.domains import reminders
+from app.domains import monitors, reminders
 from app.llm import llm_router
 
 router = APIRouter(prefix="/api/proactive", tags=["proactive"])
@@ -56,6 +56,19 @@ class AutopilotPayload(BaseModel):
     briefing_time: str = Field(default="08:00", max_length=10)
 
 
+class WatchRulePayload(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+    rule_type: str = Field(default="stock_move")
+    target: str = Field(min_length=1, max_length=400)
+    condition: dict[str, Any] = Field(default_factory=dict)
+    cooldown_minutes: int = Field(default=180, ge=5, le=1440)
+    notify_feishu: bool = True
+
+
+class ToggleWatchRulePayload(BaseModel):
+    enabled: bool
+
+
 @router.get("/overview")
 async def proactive_overview(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
     tasks = await autonomous.list_tasks(user["id"], limit=20)
@@ -63,9 +76,11 @@ async def proactive_overview(user: dict[str, Any] = Depends(get_current_user)) -
     jobs = await autonomous.list_scheduled_jobs(user["id"])
     notifs, unread = await autonomous.list_notifications(user["id"], limit=30)
     rem_list = await reminders.list_reminders(user["id"], status="all", limit=30)
+    rules_list = await monitors.list_watch_rules(user["id"])
     return {
         "tasks": tasks,
         "watch_sources": sources,
+        "watch_rules": rules_list,
         "scheduled_jobs": jobs,
         "reminders": rem_list,
         "notifications": notifs,
@@ -209,3 +224,48 @@ async def setup_autopilot_route(
     b_time = payload.briefing_time if payload else "08:00"
     res = await autonomous.setup_personal_autopilot(user["id"], briefing_time=b_time)
     return {"autopilot": res}
+
+
+@router.post("/watch-rules")
+async def create_watch_rule_route(
+    payload: WatchRulePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    try:
+        rule = await monitors.create_watch_rule(
+            uid=user["id"],
+            name=payload.name,
+            rule_type=payload.rule_type,
+            target=payload.target,
+            condition=payload.condition,
+            cooldown_minutes=payload.cooldown_minutes,
+            notify_feishu=payload.notify_feishu,
+        )
+        return {"rule": rule}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/watch-rules/{rule_id}/toggle")
+async def toggle_watch_rule_route(
+    rule_id: int,
+    payload: ToggleWatchRulePayload,
+    user: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    rule = await monitors.toggle_watch_rule(user["id"], rule_id, payload.enabled)
+    if not rule:
+        raise HTTPException(status_code=404, detail="监控规则不存在")
+    return {"rule": rule}
+
+
+@router.delete("/watch-rules/{rule_id}")
+async def delete_watch_rule_route(rule_id: int, user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    if not await monitors.delete_watch_rule(user["id"], rule_id):
+        raise HTTPException(status_code=404, detail="监控规则不存在")
+    return {"ok": True}
+
+
+@router.post("/watch-rules/check-now")
+async def check_watch_rules_now_route(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+    alerts = await monitors.evaluate_watch_rules(llm_router, uid=user["id"], force=True)
+    return {"checked": True, "alerts": alerts}

@@ -40,9 +40,10 @@ async def security_headers(request: Request, call_next) -> Response:
     response: Response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Content-Security-Policy"] = (
+    response.headers.setdefault(
+        "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
-        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        "frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
     )
     if is_https_enabled():
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"

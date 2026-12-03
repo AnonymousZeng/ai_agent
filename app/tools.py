@@ -11,7 +11,7 @@ from typing import Any, Awaitable, Callable
 from app import artifacts, autonomous, evolution, market, memory, sandbox, search
 from app.channels import feishu
 from app.db import get_db
-from app.domains import health, invest, knowledge, profiles, reminders, study
+from app.domains import health, invest, knowledge, monitors, profiles, reminders, study
 
 
 @dataclass
@@ -574,6 +574,74 @@ async def _tool_complete_reminder(uid: int, args: dict[str, Any], ctx: dict[str,
     }
 
 
+async def _tool_generate_html_report(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    info = await artifacts.create_html_report(
+        uid=uid,
+        title=str(args.get("title") or "可视化分析报告"),
+        subtitle=str(args.get("subtitle") or ""),
+        executive_summary=str(args.get("executive_summary") or ""),
+        metrics=args.get("metrics") or [],
+        sections=args.get("sections") or [],
+        session_id=ctx.get("session_id"),
+    )
+    ctx.setdefault("files", []).append(info)
+    return {
+        "summary": f"已生成交互式 HTML 报告《{info['filename']}》（支持网页在线预览与筛选排序）",
+        "data": info,
+        "file": info,
+        "undo_payload": {"kind": "delete_file", "file_id": info["id"]},
+    }
+
+
+async def _tool_run_multi_agent_project(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    title = str(args.get("title") or "").strip()[:80] or "多Agent协同项目"
+    goal = str(args.get("goal") or title).strip()
+    notify_feishu = bool(args.get("notify_feishu", True))
+    task = await autonomous.start_background_task(
+        uid=uid,
+        task_type="multi_agent",
+        title=title,
+        goal=goal,
+        llm_router=ctx["llm_router"],
+        notify_feishu=notify_feishu,
+    )
+    return {
+        "summary": f"已启动多 Agent 专家协同流水线「{title}」（规划→并行专家→独立质检→可视化交付）",
+        "data": {"task_id": task["id"], "status": task["status"], "title": task["title"]},
+    }
+
+
+async def _tool_create_watch_rule(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    cond: dict[str, Any] = {}
+    for k in ("pct_threshold", "price_above", "price_below", "keywords"):
+        if args.get(k) not in (None, "", []):
+            cond[k] = args[k]
+    rule = await monitors.create_watch_rule(
+        uid=uid,
+        name=str(args.get("name") or "").strip(),
+        rule_type=str(args.get("rule_type") or "stock_move"),
+        target=str(args.get("target") or "").strip(),
+        condition=cond,
+        cooldown_minutes=int(args.get("cooldown_minutes") or 180),
+        notify_feishu=bool(args.get("notify_feishu", True)),
+    )
+    return {
+        "summary": f"已创建事件预警规则「{rule['name']}」({rule['rule_type']})",
+        "data": rule,
+        "undo_payload": {"kind": "delete_watch_rule", "rule_id": rule["id"]},
+    }
+
+
+async def _tool_list_watch_rules(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    rules = await monitors.list_watch_rules(uid)
+    return {"summary": f"共有 {len(rules)} 条事件异动守望规则", "data": {"rules": rules}}
+
+
+async def _tool_check_watch_rules_now(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
+    alerts = await monitors.evaluate_watch_rules(ctx.get("llm_router"), uid=uid, force=True)
+    return {"summary": f"已完成即时巡检，触发 {len(alerts)} 条预警", "data": {"alerts": alerts}}
+
+
 async def _tool_setup_autopilot(uid: int, args: dict[str, Any], ctx: dict[str, Any]) -> dict[str, Any]:
     b_time = str(args.get("briefing_time") or "08:00").strip()
     res = await autonomous.setup_personal_autopilot(uid, briefing_time=b_time)
@@ -1043,6 +1111,18 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
                                         "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
                                     },
                                 },
+                                "chart": {
+                                    "type": "object",
+                                    "description": "可选：自动渲染高清中文数据图表并嵌入本页（左文右图或全幅图表）",
+                                    "properties": {
+                                        "type": {"type": "string", "enum": ["bar", "horizontal_bar", "line", "pie"]},
+                                        "title": {"type": "string"},
+                                        "unit": {"type": "string"},
+                                        "labels": {"type": "array", "items": {"type": "string"}},
+                                        "values": {"type": "array", "items": {"type": "number"}},
+                                        "series": {"type": "array", "items": {"type": "object"}},
+                                    },
+                                },
                                 "notes": {"type": "string", "description": "演讲者备注"},
                             },
                             "required": ["title"],
@@ -1080,6 +1160,17 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
                                     "properties": {
                                         "headers": {"type": "array", "items": {"type": "string"}},
                                         "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}},
+                                    },
+                                },
+                                "chart": {
+                                    "type": "object",
+                                    "description": "可选：嵌入高清中文图表（bar/horizontal_bar/line/pie）",
+                                    "properties": {
+                                        "type": {"type": "string", "enum": ["bar", "horizontal_bar", "line", "pie"]},
+                                        "title": {"type": "string"},
+                                        "unit": {"type": "string"},
+                                        "labels": {"type": "array", "items": {"type": "string"}},
+                                        "values": {"type": "array", "items": {"type": "number"}},
                                     },
                                 },
                             },
@@ -1171,6 +1262,88 @@ TOOL_REGISTRY: dict[str, ToolSpec] = {
             handler=_tool_complete_reminder,
         ),
         ToolSpec(
+            name="generate_html_report",
+            description="生成可在线预览与离线打开的交互式可视化 HTML 报告/看板 (.html)，支持 KPI 指标卡、高清中文图表与可筛选排序的数据表。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "subtitle": {"type": "string"},
+                    "executive_summary": {"type": "string"},
+                    "metrics": {
+                        "type": "array",
+                        "items": {"type": "object", "properties": {"label": {"type": "string"}, "value": {"type": "string"}, "delta": {"type": "string"}}},
+                    },
+                    "sections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "heading": {"type": "string"},
+                                "paragraphs": {"type": "array", "items": {"type": "string"}},
+                                "bullets": {"type": "array", "items": {"type": "string"}},
+                                "chart": {"type": "object", "description": "bar/horizontal_bar/line/pie 图表规范"},
+                                "table": {"type": "object", "description": "{headers, rows} 交互表格"},
+                            },
+                        },
+                    },
+                },
+                "required": ["title", "sections"],
+            },
+            risk_level="L1",
+            handler=_tool_generate_html_report,
+        ),
+        ToolSpec(
+            name="run_multi_agent_project",
+            description="启动多 Agent 专家协同流水线处理复杂研究或重型交付项目：规划师拆解与立验收标准 → 多专家并行调研与定量分析 → 独立质检员打分与自动补漏 → 输出带图表的完整报告/PPT/HTML看板并推送飞书。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string", "description": "项目标题"},
+                    "goal": {"type": "string", "description": "完整目标描述（可明确指定最终需要 PPT / Word / HTML 看板或 Excel）"},
+                    "notify_feishu": {"type": "boolean"},
+                },
+                "required": ["title", "goal"],
+            },
+            risk_level="L0",
+            handler=_tool_run_multi_agent_project,
+        ),
+        ToolSpec(
+            name="create_watch_rule",
+            description="创建事件/异动驱动的实时监控预警规则：stock_move(盘中股价涨跌超阈值或突破/跌破目标价秒推飞书)、stock_announcement(上市公司新官方公告实时监控)、rss_keyword(RSS源关键词实时捕捉)。",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "规则名称，如“持仓异动±5%预警”"},
+                    "rule_type": {"type": "string", "enum": ["stock_move", "stock_announcement", "rss_keyword"]},
+                    "target": {"type": "string", "description": "股票代码/名称（多个用逗号分隔，或填 PORTFOLIO 自动监控全部持仓），或 RSS 链接"},
+                    "pct_threshold": {"type": "number", "description": "涨跌幅绝对值阈值（如 5 表示 ±5%）"},
+                    "price_above": {"type": "number", "description": "价格突破上限预警"},
+                    "price_below": {"type": "number", "description": "价格跌破下限预警"},
+                    "keywords": {"type": "array", "items": {"type": "string"}, "description": "公告或 RSS 关键词过滤列表（留空则监控全部新条目）"},
+                    "cooldown_minutes": {"type": "integer", "description": "防刷屏冷却分钟数（默认 180）"},
+                    "notify_feishu": {"type": "boolean"},
+                },
+                "required": ["name", "rule_type", "target"],
+            },
+            risk_level="L1",
+            handler=_tool_create_watch_rule,
+        ),
+        ToolSpec(
+            name="list_watch_rules",
+            description="查看已配置的事件/异动实时监控预警规则列表。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_list_watch_rules,
+        ),
+        ToolSpec(
+            name="check_watch_rules_now",
+            description="立即执行一次全部已启用事件/异动监控规则的巡检并返回触发结果。",
+            parameters={"type": "object", "properties": {}},
+            risk_level="L0",
+            handler=_tool_check_watch_rules_now,
+        ),
+        ToolSpec(
             name="setup_personal_autopilot",
             description="一键开启个人主动守望套装：自动创建每日主动晨报定时任务（推飞书）与每周日深夜自动自我进化任务（自动去重）。当用户同意开启日常守望或说“帮我一键配好每日晨报”时调用。",
             parameters={
@@ -1212,6 +1385,7 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "save_personal_memory",
         "run_python_analysis",
         "start_deep_research",
+        "run_multi_agent_project",
         "create_scheduled_job",
         "create_reminder",
         "upsert_agent_skill",
@@ -1223,6 +1397,7 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "create_invest_thesis",
         "list_invest_theses",
         "add_invest_review",
+        "create_watch_rule",
     ),
     "health": (
         "log_health_entry",
@@ -1241,6 +1416,7 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "generate_ppt",
         "generate_docx",
         "generate_xlsx",
+        "generate_html_report",
         "list_generated_files",
     ),
     "knowledge": (
@@ -1255,6 +1431,9 @@ TOOL_DOMAINS: dict[str, tuple[str, ...]] = {
         "send_feishu_notice",
         "list_reminders",
         "complete_reminder",
+        "create_watch_rule",
+        "list_watch_rules",
+        "check_watch_rules_now",
         "setup_personal_autopilot",
     ),
     "evolution": (
@@ -1284,7 +1463,7 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "office": (
         "ppt", "pptx", "幻灯片", "演示文稿", "word", "docx", "汇报", "周报", "月报", "方案书",
         "报告文件", "excel", "xlsx", "表格", "电子表格", "生成文件", "导出", "下载文件", "做成文件",
-        "做份", "做个表", "写份报告", "写个方案",
+        "做份", "做个表", "写份报告", "写个方案", "html", "看板", "图表", "画图", "可视化",
     ),
     "knowledge": (
         "知识库", "笔记", "摘录", "文档", "资料", "收藏", "抓取", "链接", "文章", "删掉文档",
@@ -1293,7 +1472,7 @@ _DOMAIN_KEYWORDS: dict[str, tuple[str, ...]] = {
     "proactive": (
         "晨报", "简报", "雷达", "订阅", "rss", "追踪", "关注源", "推送", "发飞书", "飞书群",
         "通知我", "巡检", "日报", "提醒", "待办", "日程", "todo", "闹钟", "完成了", "已完成", "截止",
-        "守望", "一键开启", "自动进化", "配好",
+        "守望", "一键开启", "自动进化", "配好", "异动", "预警", "监控", "阈值", "暴涨", "暴跌", "新公告",
     ),
     "evolution": (
         "记忆", "忘了", "删记忆", "删除记忆", "技能", "sop", "进化", "反思", "错题", "规范",
@@ -1478,6 +1657,8 @@ async def undo_action(uid: int, action_id: str) -> dict[str, Any]:
         await artifacts.delete_file(uid, str(undo["file_id"]))
     elif kind == "delete_reminder":
         await reminders.delete_reminder(uid, int(undo["reminder_id"]))
+    elif kind == "delete_watch_rule":
+        await monitors.delete_watch_rule(uid, int(undo["rule_id"]))
     else:
         raise ValueError("该操作不支持自动撤销")
 

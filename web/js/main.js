@@ -8,6 +8,7 @@ import {
   openHealthModal,
   openIngestUrlModal,
   openInvestReviewModal,
+  openMultiAgentModal,
   openNewCardModal,
   openNewEventModal,
   openNewGoalModal,
@@ -19,6 +20,7 @@ import {
   openNewSkillModal,
   openNewThesisModal,
   openNewWatchModal,
+  openNewWatchRuleModal,
   openQuizCardModal,
   renderWorkspaceHTML,
 } from './workspace.js';
@@ -521,6 +523,23 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (target.id === 'openDeepResearch') { openDeepResearchModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openMultiAgent') { openMultiAgentModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'openNewWatchRule') { openNewWatchRuleModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
+  if (target.id === 'checkWatchRulesNow') {
+    target.disabled = true;
+    try {
+      const res = await api('/proactive/watch-rules/check-now', { method: 'POST' });
+      toast(`即时巡检完成，触发 ${res.alerts?.length || 0} 条预警`);
+      await refreshWorkspace();
+      renderAll();
+    } catch (err) { toast(err.message); target.disabled = false; }
+    return;
+  }
+  if (target.dataset.toggleRule) {
+    await api(`/proactive/watch-rules/${target.dataset.toggleRule}/toggle`, { method: 'PUT', body: { enabled: target.dataset.enabled !== '1' } });
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
+  if (target.dataset.delRule) { await api(`/proactive/watch-rules/${target.dataset.delRule}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
   if (target.id === 'openNewReminder') { openNewReminderModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
   if (target.dataset.toggleRem) {
     await api(`/proactive/reminders/${target.dataset.toggleRem}/toggle`, { method: 'PUT', body: { done: target.dataset.done === '1' } });

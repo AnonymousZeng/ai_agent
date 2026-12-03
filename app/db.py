@@ -447,6 +447,24 @@ CREATE TABLE IF NOT EXISTS reminders (
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_uid_due ON reminders(uid, status, due_at ASC);
+
+CREATE TABLE IF NOT EXISTS watch_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    rule_type TEXT NOT NULL,
+    target TEXT NOT NULL,
+    condition_json TEXT NOT NULL DEFAULT '{}',
+    cooldown_minutes INTEGER NOT NULL DEFAULT 180,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    notify_feishu INTEGER NOT NULL DEFAULT 1,
+    last_checked_at INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at INTEGER NOT NULL DEFAULT 0,
+    last_state_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_rules_uid ON watch_rules(uid, enabled, last_checked_at ASC);
 """
 
 

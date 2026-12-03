@@ -12,7 +12,7 @@ from typing import Any
 from app import evolution, market, memory, rag, search
 from app.channels import feishu
 from app.db import get_db
-from app.domains import health, invest, knowledge, profiles, reminders, study
+from app.domains import health, invest, knowledge, monitors, profiles, reminders, study
 from app.llm import ModelRouter
 
 logger = logging.getLogger("hejia.autonomous")
@@ -247,7 +247,11 @@ async def start_background_task(
 ) -> dict[str, Any]:
     task_id = "task_" + secrets.token_urlsafe(8)
     now = int(time.time())
-    t_type = task_type if task_type in ("deep_research", "briefing", "custom_goal", "self_evolution") else "deep_research"
+    t_type = (
+        task_type
+        if task_type in ("deep_research", "briefing", "custom_goal", "self_evolution", "multi_agent")
+        else "deep_research"
+    )
     async with get_db() as db:
         await db.execute(
             """
@@ -286,6 +290,19 @@ async def start_background_task(
                     )
             elif t_type == "custom_goal":
                 await _execute_custom_goal(task_id, uid, title, goal, llm_router, notify_feishu)
+            elif t_type == "multi_agent":
+                from app import multi_agent
+
+                await multi_agent.execute_multi_agent_project(
+                    task_id=task_id,
+                    uid=uid,
+                    title=title,
+                    goal=goal,
+                    llm_router=llm_router,
+                    notify_feishu=notify_feishu,
+                    update_task=_update_task,
+                    create_notification=create_notification,
+                )
             else:
                 await _execute_deep_research(task_id, uid, title, goal, llm_router, notify_feishu)
         except Exception as exc:
@@ -928,11 +945,12 @@ async def run_due_scheduled_jobs(llm_router: ModelRouter, now_ts: int | None = N
 
 
 async def proactive_heartbeat_loop(llm_router: ModelRouter, stop_event: asyncio.Event) -> None:
-    """常驻主动心跳协程：每 30 秒检查一次定时任务与到期一次性提醒。"""
+    """常驻主动心跳协程：每 30 秒检查定时任务、到期一次性提醒与事件/异动守望规则。"""
     while not stop_event.is_set():
         try:
             await run_due_scheduled_jobs(llm_router)
             await reminders.fire_due_reminders()
+            await monitors.evaluate_watch_rules(llm_router, force=False)
         except Exception:
             logger.exception("proactive heartbeat loop tick failed")
         try:

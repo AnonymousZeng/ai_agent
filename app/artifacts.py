@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import datetime as dt
+import html as html_lib
 import re
 import secrets
 import time
 from pathlib import Path
 from typing import Any
 
+from app import charts
 from app.config import get_data_dir
 from app.db import get_db
 
@@ -83,7 +85,7 @@ async def _register_file(
             (file_id, uid, file_type, title[:120], filename[:140], str(path), size, summary[:400], session_id, now),
         )
         await db.commit()
-    return {
+    out = {
         "id": file_id,
         "file_type": file_type,
         "title": title[:120],
@@ -93,6 +95,9 @@ async def _register_file(
         "download_url": f"/api/files/{file_id}/download",
         "created_at": now,
     }
+    if file_type == "html":
+        out["preview_url"] = f"/api/files/{file_id}/preview"
+    return out
 
 
 async def list_files(uid: int, limit: int = 30) -> list[dict[str, Any]]:
@@ -109,6 +114,8 @@ async def list_files(uid: int, limit: int = 30) -> list[dict[str, Any]]:
         for r in await cur.fetchall():
             d = dict(r)
             d["download_url"] = f"/api/files/{d['id']}/download"
+            if d["file_type"] == "html":
+                d["preview_url"] = f"/api/files/{d['id']}/preview"
             rows.append(d)
     return rows
 
@@ -271,8 +278,50 @@ async def create_ppt(
 
         layout = str(s.get("layout") or "bullets").lower()
         tbl = s.get("table") if isinstance(s.get("table"), dict) else None
+        chart_spec = s.get("chart") if isinstance(s.get("chart"), dict) else None
+        temp_chart_path: Path | None = None
 
-        if tbl and tbl.get("headers") and tbl.get("rows"):
+        if chart_spec:
+            try:
+                bullets_c = s.get("bullets") or []
+                if isinstance(bullets_c, str):
+                    bullets_c = [ln.strip() for ln in bullets_c.splitlines() if ln.strip()]
+                avail_h = max(2.6, 6.72 - content_top)
+                if bullets_c:
+                    temp_chart_path = charts.render_chart_file(chart_spec, width=6.2, height=4.1, dpi=180)
+                    # 左文右图双栏
+                    card = slide.shapes.add_shape(MSO_SHAPE.ROUNDED_RECTANGLE, Inches(0.75), Inches(content_top), Inches(5.35), Inches(avail_h))
+                    card.fill.solid()
+                    card.fill.fore_color.rgb = c_card
+                    card.line.color.rgb = RGBColor(218, 224, 228)
+                    btf = card.text_frame
+                    btf.word_wrap = True
+                    btf.margin_left = Inches(0.28)
+                    btf.margin_right = Inches(0.24)
+                    btf.margin_top = Inches(0.22)
+                    for bi, b in enumerate(bullets_c[:7]):
+                        bp = btf.paragraphs[0] if bi == 0 else btf.add_paragraph()
+                        bp.space_before = Pt(0 if bi == 0 else 10)
+                        bp.line_spacing = 1.2
+                        br = bp.add_run()
+                        br.text = f"▪  {str(b).strip()}"
+                        _style_run(br, 14.5, c_ink)
+                    slide.shapes.add_picture(str(temp_chart_path), Inches(6.3), Inches(content_top), width=Inches(6.28), height=Inches(min(avail_h, 4.4)))
+                else:
+                    temp_chart_path = charts.render_chart_file(chart_spec, width=9.4, height=4.4, dpi=180)
+                    slide.shapes.add_picture(str(temp_chart_path), Inches(1.15), Inches(content_top), width=Inches(11.0), height=Inches(min(avail_h, 5.1)))
+            except Exception:
+                chart_spec = None
+            finally:
+                if temp_chart_path and temp_chart_path.exists():
+                    try:
+                        temp_chart_path.unlink()
+                    except OSError:
+                        pass
+
+        if chart_spec:
+            pass
+        elif tbl and tbl.get("headers") and tbl.get("rows"):
             headers = [str(h) for h in tbl["headers"][:6]]
             rows_data = [[str(c) for c in r[: len(headers)]] for r in tbl["rows"][:8]]
             n_rows = len(rows_data) + 1
@@ -543,6 +592,29 @@ async def create_docx(
                     r.font.size = Pt(9.5)
             doc.add_paragraph()
 
+        chart_spec = sec_obj.get("chart")
+        if isinstance(chart_spec, dict):
+            tmp_c: Path | None = None
+            try:
+                tmp_c = charts.render_chart_file(chart_spec, width=7.2, height=4.0, dpi=180)
+                cp = doc.add_paragraph()
+                cp.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                cp.add_run().add_picture(str(tmp_c), width=Inches(5.9))
+                if chart_spec.get("title"):
+                    cap = doc.add_paragraph()
+                    cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+                    cr = cap.add_run(f"图：{str(chart_spec['title'])[:60]}")
+                    cr.font.size = Pt(9)
+                    cr.font.color.rgb = RGBColor(95, 111, 103)
+            except Exception:
+                pass
+            finally:
+                if tmp_c and tmp_c.exists():
+                    try:
+                        tmp_c.unlink()
+                    except OSError:
+                        pass
+
     file_id = "doc_" + secrets.token_urlsafe(8)
     filename = _safe_filename(clean_title, "docx")
     out_path = artifacts_dir() / f"{file_id}.docx"
@@ -678,5 +750,193 @@ async def create_xlsx(
         filename=filename,
         path=out_path,
         summary=f"Excel 表格（{len(wb.sheetnames)} 个工作表，共 {total_rows} 行数据）",
+        session_id=session_id,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. 生成可交互可视化 HTML 报告/看板 (.html，支持浏览器在线预览与离线打开)
+# ---------------------------------------------------------------------------
+async def create_html_report(
+    uid: int,
+    title: str,
+    subtitle: str = "",
+    executive_summary: str = "",
+    metrics: list[dict[str, Any]] | None = None,
+    sections: list[dict[str, Any]] | None = None,
+    session_id: int | None = None,
+) -> dict[str, Any]:
+    clean_title = (title or "").strip()[:100]
+    sec_list = sections or []
+    if not clean_title or (not sec_list and not executive_summary):
+        raise ValueError("HTML 报告标题与正文内容均不能为空")
+
+    e = html_lib.escape
+    today_str = dt.date.today().strftime("%Y-%m-%d")
+
+    kpi_html = ""
+    if metrics:
+        cards = []
+        for m in metrics[:6]:
+            if not isinstance(m, dict):
+                continue
+            cards.append(
+                f'<div class="kpi"><div class="kpi-l">{e(str(m.get("label") or ""))}</div>'
+                f'<div class="kpi-v">{e(str(m.get("value") or ""))}</div>'
+                + (f'<div class="kpi-s">{e(str(m.get("delta") or ""))}</div>' if m.get("delta") else "")
+                + "</div>"
+            )
+        if cards:
+            kpi_html = f'<section class="kpi-grid">{"".join(cards)}</section>'
+
+    summary_html = (
+        f'<section class="summary"><strong>核心结论</strong><p>{e(executive_summary.strip())}</p></section>'
+        if (executive_summary or "").strip()
+        else ""
+    )
+
+    sec_blocks: list[str] = []
+    chart_count = 0
+    for idx, sec in enumerate(sec_list[:20], 1):
+        if not isinstance(sec, dict):
+            continue
+        parts: list[str] = []
+        heading = str(sec.get("heading") or f"章节 {idx}").strip()
+        parts.append(f"<h2>{e(heading)}</h2>")
+        for p in sec.get("paragraphs") or []:
+            if str(p).strip():
+                parts.append(f"<p>{e(str(p).strip())}</p>")
+        bullets = [str(b).strip() for b in (sec.get("bullets") or []) if str(b).strip()]
+        if bullets:
+            parts.append("<ul>" + "".join(f"<li>{e(b)}</li>" for b in bullets) + "</ul>")
+
+        chart_spec = sec.get("chart")
+        if isinstance(chart_spec, dict):
+            try:
+                data_uri = charts.chart_to_data_uri(chart_spec)
+                chart_count += 1
+                cap = e(str(chart_spec.get("title") or ""))
+                parts.append(
+                    f'<figure class="chart-box"><img src="{data_uri}" alt="{cap}" />'
+                    + (f"<figcaption>{cap}</figcaption>" if cap else "")
+                    + "</figure>"
+                )
+            except Exception:
+                pass
+
+        tbl = sec.get("table")
+        if isinstance(tbl, dict) and tbl.get("headers") and tbl.get("rows"):
+            headers = [str(x) for x in tbl["headers"][:10]]
+            rows_data = tbl["rows"][:150]
+            tid = f"tbl_{idx}"
+            th_html = "".join(
+                f'<th data-sort-col="{ci}" title="点击排序">{e(h)} ↕</th>' for ci, h in enumerate(headers)
+            )
+            tr_html = "".join(
+                "<tr>" + "".join(f"<td>{e(str(r[ci]) if ci < len(r) else '')}</td>" for ci in range(len(headers))) + "</tr>"
+                for r in rows_data
+            )
+            parts.append(
+                f'<div class="tbl-tools"><input type="search" class="tbl-filter" data-target="{tid}" placeholder="筛选表格关键词…" /></div>'
+                f'<div class="tbl-wrap"><table id="{tid}"><thead><tr>{th_html}</tr></thead><tbody>{tr_html}</tbody></table></div>'
+            )
+
+        sec_blocks.append(f'<section class="card">{"".join(parts)}</section>')
+
+    html_doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>{e(clean_title)}</title>
+<style>
+  :root {{ --ink:#1f3a32; --muted:#5f6f67; --paper:#f6f4ef; --card:#fffdf8; --line:#d7dbd0; --green:#235745; --accent:#c98c2b; }}
+  * {{ box-sizing:border-box; }}
+  body {{ margin:0; padding:28px 18px 60px; background:var(--paper); color:var(--ink); font:15px/1.68 "PingFang SC","Noto Sans CJK SC",system-ui,sans-serif; }}
+  .wrap {{ max-width:980px; margin:0 auto; display:flex; flex-direction:column; gap:18px; }}
+  header {{ background:var(--green); color:#fff; padding:28px 30px; border-radius:18px; border-left:8px solid var(--accent); }}
+  header h1 {{ margin:0 0 6px; font-size:28px; line-height:1.25; }}
+  header .sub {{ opacity:.86; font-size:14px; }}
+  .kpi-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; }}
+  .kpi {{ background:var(--card); border:1px solid var(--line); border-radius:14px; padding:16px 18px; }}
+  .kpi-l {{ color:var(--muted); font-size:12px; }}
+  .kpi-v {{ font-size:24px; font-weight:750; color:var(--green); margin-top:4px; }}
+  .kpi-s {{ font-size:12px; color:var(--accent); margin-top:2px; }}
+  .summary {{ background:#eaf2ea; border-left:4px solid var(--green); border-radius:12px; padding:16px 20px; }}
+  .summary p {{ margin:6px 0 0; }}
+  .card {{ background:var(--card); border:1px solid var(--line); border-radius:16px; padding:22px 24px; }}
+  .card h2 {{ margin:0 0 12px; font-size:19px; color:var(--green); border-bottom:1px solid var(--line); padding-bottom:8px; }}
+  .card p {{ margin:8px 0; }}
+  .card ul {{ margin:8px 0 12px; padding-left:22px; }}
+  .card li {{ margin:5px 0; }}
+  .chart-box {{ margin:14px 0; text-align:center; }}
+  .chart-box img {{ max-width:100%; height:auto; border-radius:10px; border:1px solid #e6e8e0; }}
+  .chart-box figcaption {{ font-size:12px; color:var(--muted); margin-top:6px; }}
+  .tbl-tools {{ margin:10px 0 6px; display:flex; justify-content:flex-end; }}
+  .tbl-filter {{ padding:6px 10px; border:1px solid var(--line); border-radius:8px; background:#fff; min-width:210px; font-size:13px; }}
+  .tbl-wrap {{ overflow-x:auto; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13.5px; }}
+  th, td {{ padding:9px 11px; border-bottom:1px solid var(--line); text-align:left; }}
+  th {{ background:var(--green); color:#fff; cursor:pointer; user-select:none; white-space:nowrap; }}
+  tbody tr:nth-child(even) {{ background:#f5f7f3; }}
+  footer {{ text-align:center; color:var(--muted); font-size:12px; margin-top:10px; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>{e(clean_title)}</h1>
+    <div class="sub">{e(subtitle.strip() + " · " if subtitle.strip() else "")}{today_str} · 合家 AI 交互式可视化报告</div>
+  </header>
+  {kpi_html}
+  {summary_html}
+  {"".join(sec_blocks)}
+  <footer>由合家 AI 自动生成 · 支持点击表头排序与关键词筛选 · 可按 Ctrl/Cmd+P 导出 PDF</footer>
+</div>
+<script>
+document.querySelectorAll('.tbl-filter').forEach(inp => {{
+  inp.addEventListener('input', () => {{
+    const q = inp.value.trim().toLowerCase();
+    const tbl = document.getElementById(inp.dataset.target);
+    if (!tbl) return;
+    tbl.querySelectorAll('tbody tr').forEach(tr => {{
+      tr.style.display = !q || tr.textContent.toLowerCase().includes(q) ? '' : 'none';
+    }});
+  }});
+}});
+document.querySelectorAll('th[data-sort-col]').forEach(th => {{
+  th.addEventListener('click', () => {{
+    const col = Number(th.dataset.sortCol);
+    const tbl = th.closest('table');
+    const tbody = tbl.querySelector('tbody');
+    const asc = th.dataset.dir !== 'asc';
+    th.dataset.dir = asc ? 'asc' : 'desc';
+    const rows = Array.from(tbody.querySelectorAll('tr'));
+    rows.sort((a, b) => {{
+      const av = (a.children[col]?.textContent || '').trim();
+      const bv = (b.children[col]?.textContent || '').trim();
+      const an = parseFloat(av.replace(/[%¥$,亿万]/g, ''));
+      const bn = parseFloat(bv.replace(/[%¥$,亿万]/g, ''));
+      if (!Number.isNaN(an) && !Number.isNaN(bn)) return asc ? an - bn : bn - an;
+      return asc ? av.localeCompare(bv, 'zh-CN') : bv.localeCompare(av, 'zh-CN');
+    }});
+    rows.forEach(r => tbody.appendChild(r));
+  }});
+}});
+</script>
+</body>
+</html>"""
+
+    file_id = "htm_" + secrets.token_urlsafe(8)
+    filename = _safe_filename(clean_title, "html")
+    out_path = artifacts_dir() / f"{file_id}.html"
+    out_path.write_text(html_doc, encoding="utf-8")
+    return await _register_file(
+        uid=uid,
+        file_type="html",
+        title=clean_title,
+        filename=filename,
+        path=out_path,
+        summary=f"交互式可视化 HTML 报告（{len(sec_list)} 个章节，含 {chart_count} 张图表，支持在线预览与筛选排序）",
         session_id=session_id,
     )

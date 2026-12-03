@@ -228,8 +228,90 @@ def _is_safe_public_url(url: str) -> str:
     return url.strip()
 
 
+_JS_SHELL_MARKERS = (
+    "__next_data__",
+    "__initial_state__",
+    "enable javascript",
+    "please turn javascript on",
+    "请开启javascript",
+    "请启用javascript",
+    'id="app"',
+    'id="root"',
+    "window.__nuxt__",
+)
+
+
+def _extract_embedded_json_text(html: str) -> str:
+    """从 SPA 常见内嵌状态（如 __NEXT_DATA__）中兜底提取较长中文/英文正文段落。"""
+    m = re.search(r'<script[^>]+id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>', html, re.S | re.I)
+    if not m:
+        return ""
+    raw = m.group(1)[:300000]
+    pieces = re.findall(r'"(?:content|body|text|summary|description|articleBody)"\s*:\s*"([^"]{40,4000})"', raw)
+    if not pieces:
+        return ""
+    cleaned: list[str] = []
+    for p in pieces[:25]:
+        s = p.replace("\\n", "\n").replace('\\"', '"').strip()
+        if s and s not in cleaned:
+            cleaned.append(s)
+    return "\n\n".join(cleaned)
+
+
+def _is_js_rendered_shell(html: str, extracted_body: str) -> bool:
+    if len(extracted_body) >= 360:
+        return False
+    low = html[:30000].lower()
+    return any(mk in low for mk in _JS_SHELL_MARKERS) or len(extracted_body) < 120
+
+
+async def _fetch_dynamic_rendered(url: str, timeout: float = 20.0) -> tuple[str, str] | None:
+    """动态 JS 网页渲染兜底：优先调用本机可选 Playwright，无浏览器时走轻量 JS 渲染读取器（SSRF 已前置校验）。"""
+    # 1. 可选本地无头 Playwright（若环境安装了 playwright）
+    try:
+        from playwright.async_api import async_playwright  # type: ignore
+
+        async with async_playwright() as p:
+            browser = await p.chromium.launch(headless=True, args=["--no-sandbox", "--disable-dev-shm-usage"])
+            try:
+                page = await browser.new_page()
+                await page.route("**/*", lambda r: r.abort() if r.request.resource_type in ("image", "media", "font") else r.continue_())
+                await page.goto(url, wait_until="networkidle", timeout=int(timeout * 1000))
+                rendered_html = await page.content()
+                title, body = extract_html_article(rendered_html, url)
+                if len(body) >= 120:
+                    return title, body
+            finally:
+                await browser.close()
+    except Exception:
+        pass
+
+    # 2. 零内存开销动态渲染读取兜底（r.jina.ai 支持完整 JS 渲染并返回干净 Markdown）
+    try:
+        reader_url = f"https://r.jina.ai/{url}"
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            resp = await client.get(
+                reader_url,
+                headers={"User-Agent": "Mozilla/5.0 (compatible; HejiaPersonalAssistant/1.0)", "X-Return-Format": "markdown"},
+            )
+            if resp.status_code == 200:
+                md = resp.text[:40000].strip()
+                title = url[:80]
+                m_title = re.search(r"^Title:\s*(.+)$", md, re.M)
+                if m_title:
+                    title = m_title.group(1).strip()[:120]
+                idx = md.find("Markdown Content:")
+                body = md[idx + len("Markdown Content:") :].strip() if idx != -1 else md
+                if len(body) >= 120:
+                    return title, body[:30000]
+    except Exception:
+        pass
+    return None
+
+
 def extract_html_article(html: str, fallback_url: str = "") -> tuple[str, str]:
-    """从 HTML 提取干净标题与正文。"""
+    """从 HTML 提取干净标题与正文（兼容公众号 #js_content 与 Next.js 内嵌状态）。"""
+    embedded_json = _extract_embedded_json_text(html)
     soup = BeautifulSoup(html, "html.parser")
     for tag in soup(["script", "style", "noscript", "svg", "iframe", "nav", "footer", "aside", "form"]):
         tag.decompose()
@@ -237,13 +319,17 @@ def extract_html_article(html: str, fallback_url: str = "") -> tuple[str, str]:
     title = ""
     if soup.title and soup.title.string:
         title = soup.title.string.strip()
-    h1 = soup.find("h1")
-    if h1 and h1.get_text(strip=True) and (not title or len(h1.get_text(strip=True)) <= 80):
-        title = h1.get_text(" ", strip=True)
+    wx_title = soup.find(id="activity-name")
+    if wx_title and wx_title.get_text(strip=True):
+        title = wx_title.get_text(" ", strip=True)
+    else:
+        h1 = soup.find("h1")
+        if h1 and h1.get_text(strip=True) and (not title or len(h1.get_text(strip=True)) <= 80):
+            title = h1.get_text(" ", strip=True)
     if not title:
         title = fallback_url[:80] or "未命名网页资料"
 
-    container = soup.find("article") or soup.find("main") or soup.body or soup
+    container = soup.find(id="js_content") or soup.find("article") or soup.find("main") or soup.body or soup
     lines: list[str] = []
     for elem in container.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote", "pre"]):
         text = elem.get_text(" ", strip=True)
@@ -259,29 +345,52 @@ def extract_html_article(html: str, fallback_url: str = "") -> tuple[str, str]:
     body = "\n\n".join(dict.fromkeys(lines))
     if len(body) < 80:
         body = re.sub(r"\s{3,}", "\n\n", container.get_text("\n", strip=True))
+    if len(embedded_json) > len(body) + 120:
+        body = embedded_json
     return title[:120], body[:30000].strip()
 
 
 async def fetch_url_content(url: str, timeout: float = 15.0) -> tuple[str, str]:
-    """安全抓取公开网页并提取标题与正文。"""
+    """安全抓取公开网页并提取标题与正文（静态直抓失败或遇到 JS 渲染壳页时自动切动态渲染抓取）。"""
     safe_url = _is_safe_public_url(url)
     headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; HejiaPersonalAssistant/1.0)",
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+        ),
         "Accept": "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
     }
-    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
-        current = safe_url
-        for _ in range(4):
-            resp = await client.get(current, headers=headers)
-            if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                next_url = str(resp.url.join(resp.headers["location"]))
-                current = _is_safe_public_url(next_url)
-                continue
-            resp.raise_for_status()
-            ctype = resp.headers.get("content-type", "").lower()
-            raw = resp.content[:1_500_000].decode(resp.encoding or "utf-8", errors="replace")
-            if "html" in ctype or "<html" in raw[:500].lower():
-                return extract_html_article(raw, current)
-            first_line = next((ln.strip("# ").strip() for ln in raw.splitlines() if ln.strip()), current[:80])
-            return first_line[:120], raw[:30000].strip()
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as client:
+            current = safe_url
+            for _ in range(4):
+                resp = await client.get(current, headers=headers)
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
+                    next_url = str(resp.url.join(resp.headers["location"]))
+                    current = _is_safe_public_url(next_url)
+                    continue
+                if resp.status_code in (403, 429, 503):
+                    dyn = await _fetch_dynamic_rendered(current, timeout=20.0)
+                    if dyn:
+                        return dyn
+                resp.raise_for_status()
+                ctype = resp.headers.get("content-type", "").lower()
+                raw = resp.content[:1_500_000].decode(resp.encoding or "utf-8", errors="replace")
+                if "html" in ctype or "<html" in raw[:500].lower():
+                    title, body = extract_html_article(raw, current)
+                    if _is_js_rendered_shell(raw, body):
+                        dyn = await _fetch_dynamic_rendered(current, timeout=20.0)
+                        if dyn and len(dyn[1]) > len(body):
+                            return dyn
+                    return title, body
+                first_line = next((ln.strip("# ").strip() for ln in raw.splitlines() if ln.strip()), current[:80])
+                return first_line[:120], raw[:30000].strip()
+    except ValueError:
+        raise
+    except Exception:
+        dyn = await _fetch_dynamic_rendered(safe_url, timeout=20.0)
+        if dyn:
+            return dyn
+        raise
     raise ValueError("网页重定向次数过多")

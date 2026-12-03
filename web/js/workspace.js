@@ -193,7 +193,10 @@ function renderTodayPane() {
               .map(
                 (f) => `<div class="card row">
                   <span class="card-title" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(f.title)}</span>
-                  <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none;flex:none">⬇ 下载</a>
+                  <span class="wrap" style="flex:none">
+                    ${f.preview_url ? `<a class="btn sm primary" href="${esc(f.preview_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">👁 预览</a>` : ''}
+                    <a class="btn sm ${f.preview_url ? '' : 'primary'}" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none">⬇ 下载</a>
+                  </span>
                 </div>`
               )
               .join('')}
@@ -213,16 +216,17 @@ function fmtBytes(n) {
 
 function renderFilesPane() {
   const list = store.files || [];
-  const typeLabel = { pptx: 'PPT 演示', docx: 'Word 文档', xlsx: 'Excel 表格' };
+  const typeLabel = { pptx: 'PPT 演示', docx: 'Word 文档', xlsx: 'Excel 表格', html: '交互看板' };
   return `
     <div class="row">
-      <h3>办公文件交付</h3>
+      <h3>办公文件与可视化交付</h3>
       <span class="badge">${list.length} 份</span>
     </div>
-    <p class="sub">在网页或飞书直接说要做什么 PPT、汇报文档或表格，生成后自动存档在这里并尝试直传飞书。</p>
+    <p class="sub">支持生成带高清中文图表的 PPT / Word / Excel，以及可在线筛选排序的交互式 HTML 看板。</p>
     <div class="wrap">
-      <button type="button" class="btn sm primary" data-prompt="帮我结合我的投资持仓与最新实时行情，制作一份 6 页商务风格 PPT（含数据指标卡、持仓对比表和下阶段行动清单），生成 .pptx 文件">＋ 做汇报 PPT</button>
-      <button type="button" class="btn sm" data-prompt="帮我写一份结构化的工作周报/复盘汇报 Word 文档（.docx），先问我本周核心完成项或基于我最近的知识库记录起草">＋ 写 Word 汇报</button>
+      <button type="button" class="btn sm primary" data-prompt="帮我结合我的投资持仓与最新实时行情，制作一份带高清中文数据图表的 6 页商务 PPT（.pptx）">＋ 做带图 PPT</button>
+      <button type="button" class="btn sm" data-prompt="查一下我持仓股票的实时行情和估值，生成一份可在线预览、带图表和可排序表格的交互式 HTML 看板（.html）">＋ 做交互看板</button>
+      <button type="button" class="btn sm" data-prompt="帮我写一份结构化的工作周报/复盘汇报 Word 文档（.docx），需要含关键指标图表或表格">＋ 写 Word 汇报</button>
       <button type="button" class="btn sm" data-prompt="查一下我持仓股票的实时行情，帮我制作一份带汇总公式的 Excel 跟踪表格（.xlsx）">＋ 做 Excel 表格</button>
     </div>
     <div class="stack">
@@ -238,13 +242,14 @@ function renderFilesPane() {
                   <div class="sub" style="font-size:12px;margin-top:4px">${esc(f.filename)} · ${fmtBytes(f.size_bytes)} · ${fmtTime(f.created_at)}</div>
                   ${f.summary ? `<p class="sub" style="margin-top:4px">${esc(f.summary)}</p>` : ''}
                   <div class="wrap" style="margin-top:8px">
-                    <a class="btn sm primary" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none">⬇ 下载文件</a>
+                    ${f.preview_url ? `<a class="btn sm primary" href="${esc(f.preview_url)}" target="_blank" rel="noopener noreferrer" style="text-decoration:none">👁 在线预览</a>` : ''}
+                    <a class="btn sm ${f.preview_url ? '' : 'primary'}" href="${esc(f.download_url)}" download="${esc(f.filename)}" style="text-decoration:none">⬇ 下载文件</a>
                     <button type="button" class="btn sm danger" data-del-file="${esc(f.id)}">删除</button>
                   </div>
                 </div>`
               )
               .join('')
-          : '<div class="card sub">还没有生成的办公文件。点上方快捷按钮或在飞书直接让助理生成 PPT / Word / Excel！</div>'
+          : '<div class="card sub">还没有生成的办公文件。点上方快捷按钮或在飞书直接让助理生成带图 PPT / 交互看板 / Word / Excel！</div>'
       }
     </div>
   `;
@@ -345,10 +350,12 @@ function renderEvolutionPane() {
 
 /* ==================== 1. 主动智能引擎面板 ==================== */
 function renderProactivePane() {
-  const p = store.proactive || { tasks: [], watch_sources: [], scheduled_jobs: [], reminders: [], notifications: [], unread_count: 0 };
+  const p = store.proactive || { tasks: [], watch_sources: [], watch_rules: [], scheduled_jobs: [], reminders: [], notifications: [], unread_count: 0 };
   const feishuOn = store.feishuConfig?.enabled && store.feishuConfig?.webhook_url;
   const rems = p.reminders || [];
   const pendingRems = rems.filter((r) => r.status === 'pending');
+  const rules = p.watch_rules || [];
+  const ruleLabel = { stock_move: '股价异动', stock_announcement: '新公告预警', rss_keyword: 'RSS关键词' };
 
   return `
     <div class="row">
@@ -357,7 +364,38 @@ function renderProactivePane() {
     </div>
     <div class="grid2">
       <button type="button" class="btn primary" id="runBriefingNow">⚡ 立即生成晨报</button>
-      <button type="button" class="btn" id="openDeepResearch">🔬 派发深度调研</button>
+      <button type="button" class="btn" id="openMultiAgent">🤖 多Agent协同</button>
+    </div>
+    <div class="wrap">
+      <button type="button" class="btn sm" id="openDeepResearch">🔬 派发深度调研</button>
+      <button type="button" class="btn sm" id="openNewWatchRule">🚨 设异动预警</button>
+      <button type="button" class="btn sm" id="checkWatchRulesNow">巡检预警规则</button>
+    </div>
+
+    <div class="stack">
+      <div class="row">
+        <strong style="font-size:13px">🚨 事件与异动守望规则（${rules.length}）</strong>
+        <button type="button" class="btn sm" id="openNewWatchRule">＋ 新建规则</button>
+      </div>
+      ${
+        rules.length
+          ? rules
+              .map(
+                (r) => `<div class="card">
+                  <div class="row">
+                    <span class="card-title">${esc(r.name)} <span class="badge">${esc(ruleLabel[r.rule_type] || r.rule_type)}</span></span>
+                    <span class="badge ${r.enabled ? '' : 'warn'}">${r.enabled ? '守望中' : '已暂停'}</span>
+                  </div>
+                  <div class="sub" style="font-size:12px;margin-top:4px">目标：${esc(r.target)} · 冷却 ${r.cooldown_minutes} 分钟${r.last_triggered_at ? ` · 上次预警 ${fmtTime(r.last_triggered_at)}` : ''}</div>
+                  <div class="wrap" style="margin-top:8px">
+                    <button type="button" class="btn sm" data-toggle-rule="${r.id}" data-enabled="${r.enabled ? 1 : 0}">${r.enabled ? '暂停' : '启用'}</button>
+                    <button type="button" class="btn sm danger" data-del-rule="${r.id}">删除</button>
+                  </div>
+                </div>`
+              )
+              .join('')
+          : '<div class="card sub">暂无事件预警。设一条“持仓涨跌超 ±5% 或发新公告立即推飞书”，盘中异动第一时间通知你。</div>'
+      }
     </div>
 
     <div class="stack">
@@ -1553,6 +1591,103 @@ export function openNewReminderModal(onDone) {
       });
       closeModal();
       toast('提醒已创建');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openMultiAgentModal(onDone) {
+  openModal(
+    '启动多 Agent 专家协同项目',
+    `<form id="maForm" class="stack">
+      <label>项目标题</label>
+      <input id="maTitle" required maxlength="100" placeholder="例如：5只持仓股深度对比与可视化看板" />
+      <label>详细目标（可指定产出带图 PPT / 交互 HTML 看板 / Word）</label>
+      <textarea id="maGoal" required style="min-height:110px" placeholder="系统将自动拆解给规划师 → 多专家并行调研与定量测算 → 独立质检员打分补漏 → 自动交付报告与图表文件并推送飞书…"></textarea>
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="maFeishu" type="checkbox" checked style="width:16px;height:16px" /> 完成后自动推送飞书
+      </label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">🤖 启动专家团队</button></div>
+    </form>`
+  );
+  document.getElementById('maForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/proactive/tasks', {
+        method: 'POST',
+        body: {
+          task_type: 'multi_agent',
+          title: document.getElementById('maTitle').value,
+          goal: document.getElementById('maGoal').value,
+          notify_feishu: document.getElementById('maFeishu').checked,
+        },
+      });
+      closeModal();
+      toast('多 Agent 专家协同已启动，可在「主动」面板查看实时阶段进度');
+      await onDone();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+
+export function openNewWatchRuleModal(onDone) {
+  openModal(
+    '新建事件与异动守望规则',
+    `<form id="wrForm" class="stack">
+      <label>规则名称</label>
+      <input id="wrName" required maxlength="80" placeholder="例如：持仓盘中异动 ±5% 预警 / 三花新公告监控" />
+      <label>监控类型</label>
+      <select id="wrType">
+        <option value="stock_move">股价异动 / 到价预警（盘中每3分钟）</option>
+        <option value="stock_announcement">上市公司新官方公告实时监控（每15分钟）</option>
+        <option value="rss_keyword">RSS 源关键词实时捕捉（每15分钟）</option>
+      </select>
+      <label>监控目标（股票代码/名称用逗号分隔，填 PORTFOLIO 监控全部持仓；RSS 填 URL）</label>
+      <input id="wrTarget" required maxlength="400" value="PORTFOLIO" placeholder="PORTFOLIO 或 002050,601216 或 https://..." />
+      <div class="grid2">
+        <div><label>涨跌幅阈值（%，如 5）</label><input id="wrPct" type="number" step="0.1" value="5" placeholder="5" /></div>
+        <div><label>冷却防刷屏（分钟）</label><input id="wrCd" type="number" min="5" max="1440" value="180" /></div>
+      </div>
+      <div class="grid2">
+        <div><label>突破上限价（可选）</label><input id="wrAbove" type="number" step="0.01" placeholder="留空不限" /></div>
+        <div><label>跌破下限价（可选）</label><input id="wrBelow" type="number" step="0.01" placeholder="留空不限" /></div>
+      </div>
+      <label>公告 / RSS 关键词过滤（空格分隔，留空则监控全部新条目）</label>
+      <input id="wrKeywords" placeholder="例如：业绩 预告 减持 回购 分红" />
+      <label style="display:flex;align-items:center;gap:8px;font-weight:500">
+        <input id="wrFeishu" type="checkbox" checked style="width:16px;height:16px" /> 命中条件时秒推飞书预警
+      </label>
+      <div class="row" style="justify-content:flex-end"><button type="submit" class="btn primary">保存预警规则</button></div>
+    </form>`
+  );
+  document.getElementById('wrForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const cond = {};
+    const pct = document.getElementById('wrPct').value.trim();
+    const above = document.getElementById('wrAbove').value.trim();
+    const below = document.getElementById('wrBelow').value.trim();
+    const kws = document.getElementById('wrKeywords').value.trim();
+    if (pct !== '') cond.pct_threshold = Number(pct);
+    if (above !== '') cond.price_above = Number(above);
+    if (below !== '') cond.price_below = Number(below);
+    if (kws) cond.keywords = kws.split(/[\s,，、]+/).filter(Boolean);
+    try {
+      await api('/proactive/watch-rules', {
+        method: 'POST',
+        body: {
+          name: document.getElementById('wrName').value,
+          rule_type: document.getElementById('wrType').value,
+          target: document.getElementById('wrTarget').value,
+          condition: cond,
+          cooldown_minutes: Number(document.getElementById('wrCd').value || 180),
+          notify_feishu: document.getElementById('wrFeishu').checked,
+        },
+      });
+      closeModal();
+      toast('事件异动守望规则已启用');
       await onDone();
     } catch (err) {
       toast(err.message);
