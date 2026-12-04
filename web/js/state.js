@@ -36,4 +36,5 @@ export const store = {
   searchSettings: null,
   feishuConfig: null,
   usageStats: null,
+  familyAdmin: { members: [], invites: [] },
 };

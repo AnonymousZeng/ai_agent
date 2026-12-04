@@ -441,12 +441,45 @@ CREATE TABLE IF NOT EXISTS reminders (
     due_at INTEGER NOT NULL DEFAULT 0,
     priority TEXT NOT NULL DEFAULT 'normal',
     status TEXT NOT NULL DEFAULT 'pending',
+    scope TEXT NOT NULL DEFAULT 'personal',
     notify_feishu INTEGER NOT NULL DEFAULT 1,
     notified_at INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_uid_due ON reminders(uid, status, due_at ASC);
+
+CREATE TABLE IF NOT EXISTS family_invites (
+    code TEXT PRIMARY KEY,
+    created_by INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label TEXT NOT NULL DEFAULT '家人',
+    expires_at INTEGER NOT NULL,
+    used_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS family_groceries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    category TEXT NOT NULL DEFAULT '日用',
+    bought INTEGER NOT NULL DEFAULT 0,
+    added_by TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_family_groceries_owner ON family_groceries(owner_id, bought ASC, id DESC);
+
+CREATE TABLE IF NOT EXISTS family_chat_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sender_uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sender_name TEXT NOT NULL DEFAULT '',
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_family_chat_owner ON family_chat_messages(owner_id, id DESC);
 
 CREATE TABLE IF NOT EXISTS watch_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -488,6 +521,11 @@ async def init_db() -> None:
         msg_cols = {row[1] for row in await cur2.fetchall()}
         if "files" not in msg_cols:
             await db.execute("ALTER TABLE chat_messages ADD COLUMN files TEXT NOT NULL DEFAULT '[]'")
+        # 兼容旧库：若 reminders 缺少 scope 列则安全补充
+        cur3 = await db.execute("PRAGMA table_info(reminders)")
+        rem_cols = {row[1] for row in await cur3.fetchall()}
+        if "scope" not in rem_cols:
+            await db.execute("ALTER TABLE reminders ADD COLUMN scope TEXT NOT NULL DEFAULT 'personal'")
         await db.commit()
 
 

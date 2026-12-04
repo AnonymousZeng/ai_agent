@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from app import artifacts, ingest
 from app.agent import run_agent_turn
-from app.auth import get_current_user
+from app.auth import require_owner
 from app.channels import feishu
 from app.db import get_db
 from app.llm import llm_router
@@ -67,14 +67,14 @@ class FeishuConfigPayload(BaseModel):
 
 
 @router.get("/feishu")
-async def get_feishu_route(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+async def get_feishu_route(user: dict[str, Any] = Depends(require_owner)) -> dict[str, Any]:
     return {"feishu": await feishu.get_feishu_config(user["id"], include_secrets=False)}
 
 
 @router.put("/feishu")
 async def save_feishu_route(
     payload: FeishuConfigPayload,
-    user: dict[str, Any] = Depends(get_current_user),
+    user: dict[str, Any] = Depends(require_owner),
 ) -> dict[str, Any]:
     try:
         cfg = await feishu.save_feishu_config(
@@ -92,7 +92,7 @@ async def save_feishu_route(
 
 
 @router.post("/feishu/test")
-async def test_feishu_route(user: dict[str, Any] = Depends(get_current_user)) -> dict[str, Any]:
+async def test_feishu_route(user: dict[str, Any] = Depends(require_owner)) -> dict[str, Any]:
     try:
         res = await feishu.send_feishu_card(
             uid=user["id"],

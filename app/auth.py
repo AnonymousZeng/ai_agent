@@ -63,6 +63,12 @@ def client_ip(request: Request) -> str:
 
 
 def extract_session_token(request: Request) -> str:
+    # 优先支持原生 Android App / 设备端的 Authorization: Bearer <token>
+    auth_hdr = (request.headers.get("authorization") or "").strip()
+    if auth_hdr.lower().startswith("bearer "):
+        bearer = auth_hdr[7:].strip()
+        if bearer:
+            return bearer
     raw_cookie = request.headers.get("cookie", "")
     if not raw_cookie:
         return ""
@@ -97,14 +103,14 @@ def clear_session_cookie(response: Response) -> None:
     )
 
 
-async def create_session(uid: int, user_agent: str = "") -> str:
+async def create_session(uid: int, user_agent: str = "", ttl: int = SESSION_TTL) -> str:
     token = secrets.token_urlsafe(32)
     now = time.time()
     async with get_db() as db:
         await db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
         await db.execute(
             "INSERT INTO sessions(hash, uid, expires, user_agent, created_at) VALUES (?, ?, ?, ?, ?)",
-            (sha256_hex(token), uid, now + SESSION_TTL, user_agent[:200], int(now)),
+            (sha256_hex(token), uid, now + ttl, user_agent[:200], int(now)),
         )
         await db.commit()
     return token
@@ -128,6 +134,14 @@ async def get_current_user(request: Request) -> dict[str, Any]:
     if not row:
         raise HTTPException(status_code=401, detail="登录已失效，请重新登录")
     return dict(row)
+
+
+async def require_owner(request: Request) -> dict[str, Any]:
+    """严格隐私隔离依赖：仅允许家庭管理员（owner）访问个人投资、办公文件、学习与系统配置。"""
+    user = await get_current_user(request)
+    if user.get("role") != "owner":
+        raise HTTPException(status_code=403, detail="该功能仅管理员本人可用")
+    return user
 
 
 def verify_password(password: str, salt_hex: str, expected_hex: str) -> bool:

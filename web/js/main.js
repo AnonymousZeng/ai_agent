@@ -94,7 +94,7 @@ async function loadAllData() {
 }
 
 async function refreshWorkspace() {
-  const [proactive, evolution, filesRes, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes, usageRes] =
+  const [proactive, evolution, filesRes, docsRes, studyRes, investRes, healthAnalytics, healthLogs, profRes, evRes, memRes, modelRes, searchRes, feishuRes, usageRes, familyRes] =
     await Promise.all([
       api('/proactive/overview'),
       api('/evolution/overview'),
@@ -111,6 +111,7 @@ async function refreshWorkspace() {
       api('/settings/search'),
       api('/channels/feishu'),
       api('/settings/usage'),
+      api('/family/members'),
     ]);
   store.proactive = proactive;
   store.evolution = evolution;
@@ -130,6 +131,7 @@ async function refreshWorkspace() {
   store.searchSettings = searchRes;
   store.feishuConfig = feishuRes.feishu || {};
   store.usageStats = usageRes || null;
+  store.familyAdmin = familyRes || { members: [], invites: [] };
   store.hasModel = (modelRes.profiles || []).some((p) => (p.tier === 'strong' || p.tier === 'fast') && p.enabled && p.model);
   ensureTaskPoller();
 }
@@ -540,6 +542,17 @@ document.addEventListener('click', async (e) => {
     await refreshWorkspace(); renderWorkspaceOnly(); return;
   }
   if (target.dataset.delRule) { await api(`/proactive/watch-rules/${target.dataset.delRule}`, { method: 'DELETE' }); await refreshWorkspace(); renderWorkspaceOnly(); return; }
+  if (target.id === 'createFamilyInviteBtn') {
+    const res = await api('/family/invites', { method: 'POST', body: { label: '家人', ttl_hours: 24 } });
+    toast(`已生成家庭邀请码：${res.invite?.code}`);
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
+  if (target.dataset.delMember) {
+    if (!confirm('确认移除该家庭成员？移除后其 Android App 将立即下线。')) return;
+    await api(`/family/members/${target.dataset.delMember}`, { method: 'DELETE' });
+    toast('已移除成员');
+    await refreshWorkspace(); renderWorkspaceOnly(); return;
+  }
   if (target.id === 'openNewReminder') { openNewReminderModal(async () => { await refreshWorkspace(); renderAll(); }); return; }
   if (target.dataset.toggleRem) {
     await api(`/proactive/reminders/${target.dataset.toggleRem}/toggle`, { method: 'PUT', body: { done: target.dataset.done === '1' } });

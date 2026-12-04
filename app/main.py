@@ -4,15 +4,16 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.auth import require_owner
 from app.autonomous import proactive_heartbeat_loop, recover_interrupted_tasks
 from app.config import WEB_DIR, is_https_enabled
 from app.db import get_db, init_db
 from app.llm import llm_router
-from app.routes import auth, channels, chat, evolution, files, health, invest, knowledge, memory, proactive, settings, study
+from app.routes import auth, channels, chat, evolution, family, files, health, invest, knowledge, memory, proactive, settings, study
 
 
 @asynccontextmanager
@@ -55,18 +56,20 @@ async def security_headers(request: Request, call_next) -> Response:
     return response
 
 
+_owner_only = [Depends(require_owner)]
 app.include_router(auth.router)
-app.include_router(chat.router)
-app.include_router(proactive.router)
-app.include_router(evolution.router)
-app.include_router(files.router)
-app.include_router(knowledge.router)
-app.include_router(study.router)
-app.include_router(invest.router)
-app.include_router(health.router)
-app.include_router(memory.router)
+app.include_router(family.router)
+app.include_router(chat.router, dependencies=_owner_only)
+app.include_router(proactive.router, dependencies=_owner_only)
+app.include_router(evolution.router, dependencies=_owner_only)
+app.include_router(files.router, dependencies=_owner_only)
+app.include_router(knowledge.router, dependencies=_owner_only)
+app.include_router(study.router, dependencies=_owner_only)
+app.include_router(invest.router, dependencies=_owner_only)
+app.include_router(health.router, dependencies=_owner_only)
+app.include_router(memory.router, dependencies=_owner_only)
 app.include_router(channels.router)
-app.include_router(settings.router)
+app.include_router(settings.router, dependencies=_owner_only)
 
 
 @app.get("/healthz")

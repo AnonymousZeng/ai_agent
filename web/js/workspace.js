@@ -894,9 +894,34 @@ function renderSettingsPane() {
   const sProviders = store.searchSettings?.providers || {};
   const uToday = store.usageStats?.today || { calls: 0, prompt_tokens: 0, completion_tokens: 0, cache_hit_rate: 0, avg_tools: 0 };
   const uWeek = store.usageStats?.last_7d || { calls: 0, prompt_tokens: 0, completion_tokens: 0, cache_hit_rate: 0, avg_tools: 0 };
+  const fam = store.familyAdmin || { members: [], invites: [] };
   const fmtK = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : `${n}`);
 
   return `
+    <h3>👨‍👩‍👧 家庭成员与 Android App 邀请码</h3>
+    <div class="card stack">
+      <div class="row">
+        <strong>合家 · 家庭版（严格隐私隔离）</strong>
+        <button type="button" class="btn sm primary" id="createFamilyInviteBtn">＋ 生成邀请码</button>
+      </div>
+      <p class="sub">家人在 Android App 输入服务器地址 <code>${esc(location.origin)}</code> 与 24 小时邀请码即可加入，仅可见宝宝健康、家庭待办、菜篮子与家庭 AI，完全隔离你的投资与工作数据。</p>
+      ${
+        fam.invites?.length
+          ? `<div class="wrap">${fam.invites.map((iv) => `<span class="badge">有效邀请码：${esc(iv.code)}</span>`).join('')}</div>`
+          : ''
+      }
+      <div class="stack">
+        ${(fam.members || [])
+          .map(
+            (m) => `<div class="row" style="font-size:13px">
+              <span>${esc(m.name)} <span class="badge ${m.role === 'owner' ? '' : 'warn'}">${m.role === 'owner' ? '管理员' : '家庭成员'}</span></span>
+              ${m.role !== 'owner' ? `<button type="button" class="btn sm danger" data-del-member="${m.id}">移除</button>` : '<span class="sub">本人</span>'}
+            </div>`
+          )
+          .join('')}
+      </div>
+    </div>
+
     <h3>Token 消耗与动态路由效能</h3>
     <div class="card stack">
       <div class="grid2">
