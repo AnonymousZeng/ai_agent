@@ -21,12 +21,14 @@ class CreateInvitePayload(BaseModel):
 
 class JoinFamilyPayload(BaseModel):
     code: str = Field(min_length=4, max_length=20)
-    name: str = Field(min_length=1, max_length=32)
+    username: str = Field(min_length=3, max_length=24)
+    name: str = Field(default="", max_length=32)
     password: str = Field(min_length=6, max_length=128)
 
 
 class FamilyLoginPayload(BaseModel):
-    name: str = Field(min_length=1, max_length=32)
+    username: str = Field(default="", max_length=32)
+    name: str = Field(default="", max_length=32)
     password: str = Field(min_length=6, max_length=128)
 
 
@@ -73,6 +75,7 @@ async def join_family_route(payload: JoinFamilyPayload, request: Request) -> dic
     try:
         return await family.join_by_invite(
             code=payload.code,
+            username=payload.username,
             name=payload.name,
             password=payload.password,
             user_agent=request.headers.get("user-agent", "HejiaFamilyAndroid"),
@@ -86,6 +89,7 @@ async def family_login_route(payload: FamilyLoginPayload, request: Request) -> d
     check_rate_limit("family_login", client_ip(request), 20, 900)
     try:
         return await family.family_login(
+            username=payload.username,
             name=payload.name,
             password=payload.password,
             user_agent=request.headers.get("user-agent", "HejiaFamilyAndroid"),

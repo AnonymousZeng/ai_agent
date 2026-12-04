@@ -77,10 +77,11 @@ private fun HejiaFamilyApp(vm: FamilyViewModel = viewModel()) {
 
     if (!state.isLoggedIn) {
         LoginScreen(
-            initialServerUrl = state.serverUrl,
+            serverUrl = state.serverUrl,
             isBusy = state.isAuthBusy,
             errorMessage = state.authError,
             onClearError = vm::clearAuthError,
+            onUpdateServerUrl = vm::updateServerUrl,
             onJoin = vm::joinByInvite,
             onLogin = vm::login
         )
@@ -180,8 +181,8 @@ private fun HejiaFamilyApp(vm: FamilyViewModel = viewModel()) {
 
                 MainTab.PROFILE -> ProfileScreen(
                     userName = state.userName,
+                    username = state.username,
                     userRole = state.userRole,
-                    serverUrl = state.serverUrl,
                     home = state.home,
                     onRefresh = {
                         vm.refreshHome()

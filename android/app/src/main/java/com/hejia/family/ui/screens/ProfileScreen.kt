@@ -45,8 +45,8 @@ import com.hejia.family.ui.theme.HejiaColors
 @Composable
 fun ProfileScreen(
     userName: String,
+    username: String,
     userRole: String,
-    serverUrl: String,
     home: FamilyHomeData?,
     onRefresh: () -> Unit,
     onLogout: () -> Unit
@@ -89,7 +89,11 @@ fun ProfileScreen(
                     Spacer(Modifier.width(14.dp))
                     Column {
                         Text(
-                            text = userName.ifBlank { "家庭成员" },
+                            text = if (username.isNotBlank() && username != userName) {
+                                "$userName (@$username)"
+                            } else {
+                                userName.ifBlank { "家庭成员" }
+                            },
                             fontSize = 20.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
@@ -199,7 +203,11 @@ fun ProfileScreen(
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
                                 Text(
-                                    text = m.name,
+                                    text = if (m.username.isNotBlank() && m.username != m.name) {
+                                        "${m.name} (@${m.username})"
+                                    } else {
+                                        m.name
+                                    },
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
                                     color = HejiaColors.InkCocoa
@@ -250,7 +258,7 @@ fun ProfileScreen(
                         )
                     }
                     Text(
-                        text = serverUrl,
+                        text = "合家云端服务器 · 已连接同步",
                         fontSize = 13.sp,
                         color = HejiaColors.MutedTaupe
                     )

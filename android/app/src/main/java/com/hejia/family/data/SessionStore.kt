@@ -11,6 +11,7 @@ class SessionStore(context: Context) {
         private const val KEY_TOKEN = "token"
         private const val KEY_USER_ID = "user_id"
         private const val KEY_USER_NAME = "user_name"
+        private const val KEY_USERNAME = "username"
         private const val KEY_USER_ROLE = "user_role"
     }
 
@@ -40,6 +41,12 @@ class SessionStore(context: Context) {
             prefs.edit().putString(KEY_USER_NAME, value).apply()
         }
 
+    var username: String
+        get() = prefs.getString(KEY_USERNAME, "") ?: ""
+        set(value) {
+            prefs.edit().putString(KEY_USERNAME, value).apply()
+        }
+
     var userRole: String
         get() = prefs.getString(KEY_USER_ROLE, "member") ?: "member"
         set(value) {
@@ -49,12 +56,12 @@ class SessionStore(context: Context) {
     val isLoggedIn: Boolean
         get() = token.isNotBlank() && userName.isNotBlank()
 
-    fun saveAuth(url: String, auth: AuthResult) {
-        serverUrl = url
+    fun saveAuth(auth: AuthResult) {
         prefs.edit()
             .putString(KEY_TOKEN, auth.token)
             .putInt(KEY_USER_ID, auth.user.id)
             .putString(KEY_USER_NAME, auth.user.name)
+            .putString(KEY_USERNAME, auth.user.username)
             .putString(KEY_USER_ROLE, auth.user.role)
             .apply()
     }
@@ -64,6 +71,7 @@ class SessionStore(context: Context) {
             .remove(KEY_TOKEN)
             .remove(KEY_USER_ID)
             .remove(KEY_USER_NAME)
+            .remove(KEY_USERNAME)
             .remove(KEY_USER_ROLE)
             .apply()
     }

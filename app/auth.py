@@ -123,7 +123,7 @@ async def get_current_user(request: Request) -> dict[str, Any]:
     async with get_db() as db:
         cur = await db.execute(
             """
-            SELECT u.id, u.name, u.role
+            SELECT u.id, u.name, u.username, u.role
             FROM users u
             JOIN sessions s ON s.uid = u.id
             WHERE s.hash = ? AND s.expires > ?

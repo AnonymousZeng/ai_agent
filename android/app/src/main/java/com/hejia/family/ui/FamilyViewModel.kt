@@ -25,6 +25,7 @@ data class FamilyUiState(
     val isLoggedIn: Boolean = false,
     val serverUrl: String = SessionStore.DEFAULT_SERVER_URL,
     val userName: String = "",
+    val username: String = "",
     val userRole: String = "member",
     val activeTab: MainTab = MainTab.HOME,
     val isAuthBusy: Boolean = false,
@@ -46,6 +47,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
             isLoggedIn = store.isLoggedIn,
             serverUrl = store.serverUrl,
             userName = store.userName,
+            username = store.username,
             userRole = store.userRole
         )
     )
@@ -77,44 +79,49 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(snackbarMessage = msg) }
     }
 
-    fun joinByInvite(serverUrl: String, inviteCode: String, name: String, password: String) {
+    fun updateServerUrl(url: String) {
+        store.serverUrl = url
+        _uiState.update { it.copy(serverUrl = store.serverUrl) }
+    }
+
+    fun joinByInvite(inviteCode: String, username: String, displayName: String, password: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
             runCatching {
-                api.joinByInvite(serverUrl, inviteCode, name, password)
+                api.joinByInvite(inviteCode, username, displayName, password)
             }.onSuccess { auth ->
-                store.saveAuth(serverUrl, auth)
+                store.saveAuth(auth)
                 _uiState.update {
                     it.copy(
                         isAuthBusy = false,
                         isLoggedIn = true,
-                        serverUrl = store.serverUrl,
                         userName = auth.user.name,
+                        username = auth.user.username,
                         userRole = auth.user.role,
                         activeTab = MainTab.HOME,
-                        snackbarMessage = "欢迎回家，${auth.user.name}！"
+                        snackbarMessage = "注册成功，欢迎回家，${auth.user.name}！"
                     )
                 }
                 refreshHome()
             }.onFailure { err ->
-                _uiState.update { it.copy(isAuthBusy = false, authError = err.message ?: "加入失败") }
+                _uiState.update { it.copy(isAuthBusy = false, authError = err.message ?: "注册失败") }
             }
         }
     }
 
-    fun login(serverUrl: String, name: String, password: String) {
+    fun login(username: String, password: String) {
         viewModelScope.launch {
             _uiState.update { it.copy(isAuthBusy = true, authError = null) }
             runCatching {
-                api.login(serverUrl, name, password)
+                api.login(username, password)
             }.onSuccess { auth ->
-                store.saveAuth(serverUrl, auth)
+                store.saveAuth(auth)
                 _uiState.update {
                     it.copy(
                         isAuthBusy = false,
                         isLoggedIn = true,
-                        serverUrl = store.serverUrl,
                         userName = auth.user.name,
+                        username = auth.user.username,
                         userRole = auth.user.role,
                         activeTab = MainTab.HOME,
                         snackbarMessage = "欢迎回来，${auth.user.name}！"
@@ -152,6 +159,7 @@ class FamilyViewModel(application: Application) : AndroidViewModel(application) 
                             isRefreshing = false,
                             home = data,
                             userName = data.user.name,
+                            username = data.user.username.ifBlank { prev.username },
                             userRole = data.user.role,
                             chatMessages = data.chatHistory,
                             selectedProfileId = pickedProfile

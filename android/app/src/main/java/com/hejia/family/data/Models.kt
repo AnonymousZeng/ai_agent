@@ -3,6 +3,7 @@ package com.hejia.family.data
 data class FamilyUser(
     val id: Int,
     val name: String,
+    val username: String = "",
     val role: String
 )
 

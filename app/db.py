@@ -17,6 +17,7 @@ PRAGMA busy_timeout = 8000;
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT UNIQUE NOT NULL,
+    username TEXT NOT NULL DEFAULT '',
     salt TEXT NOT NULL,
     passwd TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'owner',
@@ -526,6 +527,14 @@ async def init_db() -> None:
         rem_cols = {row[1] for row in await cur3.fetchall()}
         if "scope" not in rem_cols:
             await db.execute("ALTER TABLE reminders ADD COLUMN scope TEXT NOT NULL DEFAULT 'personal'")
+        # 兼容旧库：若 users 缺少 username 列（家庭英文登录账号）则安全补充
+        cur4 = await db.execute("PRAGMA table_info(users)")
+        user_cols = {row[1] for row in await cur4.fetchall()}
+        if "username" not in user_cols:
+            await db.execute("ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+        await db.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username ON users(username) WHERE username != ''"
+        )
         await db.commit()
 
 

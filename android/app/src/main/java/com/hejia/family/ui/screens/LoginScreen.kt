@@ -19,10 +19,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -31,8 +30,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,25 +46,35 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hejia.family.ui.theme.HejiaColors
 
+private val USERNAME_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_-]{2,23}$")
+
 @Composable
 fun LoginScreen(
-    initialServerUrl: String,
+    serverUrl: String,
     isBusy: Boolean,
     errorMessage: String?,
     onClearError: () -> Unit,
-    onJoin: (serverUrl: String, inviteCode: String, name: String, password: String) -> Unit,
-    onLogin: (serverUrl: String, name: String, password: String) -> Unit
+    onUpdateServerUrl: (String) -> Unit,
+    onJoin: (inviteCode: String, username: String, displayName: String, password: String) -> Unit,
+    onLogin: (username: String, password: String) -> Unit
 ) {
     var isJoinMode by remember { mutableStateOf(true) }
-    var serverUrl by remember { mutableStateOf(initialServerUrl) }
-    var showServerField by remember { mutableStateOf(false) }
     var inviteCode by remember { mutableStateOf("") }
-    var name by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf("") }
+    var displayName by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+
+    // 隐藏高级入口：连点顶部图标 5 次才可修改内置服务器地址，普通家人完全无感
+    var logoTapCount by remember { mutableIntStateOf(0) }
+    var showHiddenServerDialog by remember { mutableStateOf(false) }
+
+    val cleanUsername = username.trim()
+    val usernameInvalid = isJoinMode && cleanUsername.isNotEmpty() && !USERNAME_REGEX.matches(cleanUsername)
 
     Column(
         modifier = Modifier
@@ -85,7 +96,14 @@ fun LoginScreen(
                     Brush.linearGradient(
                         listOf(HejiaColors.PrimaryLight, HejiaColors.PrimaryDark)
                     )
-                ),
+                )
+                .clickable {
+                    logoTapCount += 1
+                    if (logoTapCount >= 5) {
+                        logoTapCount = 0
+                        showHiddenServerDialog = true
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -112,7 +130,7 @@ fun LoginScreen(
 
         Spacer(Modifier.height(28.dp))
 
-        // 白色暖边登录卡片
+        // 白色暖边登录卡片（免填服务器地址，仅需邀请码或英文账号登录）
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
@@ -122,7 +140,6 @@ fun LoginScreen(
             shadowElevation = 2.dp
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
-                // 双模式切换
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -131,7 +148,7 @@ fun LoginScreen(
                         .padding(4.dp)
                 ) {
                     ModeTab(
-                        label = "邀请码加入",
+                        label = "邀请码注册",
                         selected = isJoinMode,
                         modifier = Modifier.weight(1f),
                         onClick = {
@@ -140,7 +157,7 @@ fun LoginScreen(
                         }
                     )
                     ModeTab(
-                        label = "已有账号登录",
+                        label = "账号密码登录",
                         selected = !isJoinMode,
                         modifier = Modifier.weight(1f),
                         onClick = {
@@ -160,21 +177,41 @@ fun LoginScreen(
                             onClearError()
                         },
                         label = "家庭邀请码（如 HJ-8K3P）",
-                        placeholder = "向管理员获取 6 位邀请码",
+                        placeholder = "输入管理员发来的邀请码",
                         keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Characters)
                     )
                     Spacer(Modifier.height(12.dp))
                 }
 
                 WarmTextField(
-                    value = name,
+                    value = username,
                     onValueChange = {
-                        name = it
+                        username = it.replace(" ", "")
                         onClearError()
                     },
-                    label = if (isJoinMode) "你的称呼（如 妈妈 / 外婆）" else "账号称呼",
-                    placeholder = "请输入称呼"
+                    label = if (isJoinMode) "登录账号（英文，用于后续登录）" else "登录账号（英文）",
+                    placeholder = "如：mama / waipo / baba",
+                    isError = usernameInvalid,
+                    supportingText = if (usernameInvalid) {
+                        "需以英文字母开头，3-24 位字母、数字或下划线"
+                    } else if (isJoinMode) {
+                        "注册后可凭此英文账号和密码在任意安卓手机登录"
+                    } else null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii)
                 )
+
+                if (isJoinMode) {
+                    Spacer(Modifier.height(10.dp))
+                    WarmTextField(
+                        value = displayName,
+                        onValueChange = {
+                            displayName = it
+                            onClearError()
+                        },
+                        label = "家庭称呼（选填，如 妈妈 / 外婆）",
+                        placeholder = "不填则默认显示英文账号"
+                    )
+                }
 
                 Spacer(Modifier.height(12.dp))
 
@@ -188,42 +225,6 @@ fun LoginScreen(
                     placeholder = "请输入密码",
                     isPassword = true
                 )
-
-                Spacer(Modifier.height(10.dp))
-
-                // 可折叠服务器地址配置（默认已填好云服务器）
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { showServerField = !showServerField }
-                        .padding(vertical = 6.dp, horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = "家庭服务器：${serverUrl.removePrefix("http://").removePrefix("https://")}",
-                        fontSize = 12.sp,
-                        color = HejiaColors.MutedTaupe
-                    )
-                    Icon(
-                        imageVector = if (showServerField) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = "展开服务器地址",
-                        tint = HejiaColors.MutedTaupe,
-                        modifier = Modifier.size(18.dp)
-                    )
-                }
-
-                if (showServerField) {
-                    Spacer(Modifier.height(6.dp))
-                    WarmTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = "服务器地址",
-                        placeholder = "http://120.53.118.246:8769",
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
-                    )
-                }
 
                 if (!errorMessage.isNullOrBlank()) {
                     Spacer(Modifier.height(12.dp))
@@ -244,15 +245,24 @@ fun LoginScreen(
 
                 Spacer(Modifier.height(18.dp))
 
+                val canSubmit = if (isJoinMode) {
+                    !isBusy &&
+                        inviteCode.trim().length >= 4 &&
+                        USERNAME_REGEX.matches(cleanUsername) &&
+                        password.length >= 6
+                } else {
+                    !isBusy && cleanUsername.isNotEmpty() && password.length >= 6
+                }
+
                 Button(
                     onClick = {
                         if (isJoinMode) {
-                            onJoin(serverUrl, inviteCode, name, password)
+                            onJoin(inviteCode, cleanUsername, displayName, password)
                         } else {
-                            onLogin(serverUrl, name, password)
+                            onLogin(cleanUsername, password)
                         }
                     },
-                    enabled = !isBusy && name.isNotBlank() && password.length >= 6 && (!isJoinMode || inviteCode.isNotBlank()),
+                    enabled = canSubmit,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(50.dp),
@@ -272,7 +282,7 @@ fun LoginScreen(
                         )
                     } else {
                         Text(
-                            text = if (isJoinMode) "加入家庭空间" else "登录回家",
+                            text = if (isJoinMode) "注册并加入家庭" else "登录回家",
                             fontSize = 16.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -300,12 +310,47 @@ fun LoginScreen(
                 modifier = Modifier.size(18.dp)
             )
             Text(
-                text = "家庭版仅同步宝宝健康、家庭待办与菜篮子，与管理员工作和个人隐私完全隔离。",
+                text = "已内置家庭云服务器，只需邀请码即可加入；仅同步宝宝健康、家庭待办与菜篮子，严格保护个人隐私。",
                 fontSize = 12.sp,
                 color = HejiaColors.InkCocoa.copy(alpha = 0.85f),
                 lineHeight = 17.sp
             )
         }
+    }
+
+    if (showHiddenServerDialog) {
+        var editingUrl by remember { mutableStateOf(serverUrl) }
+        AlertDialog(
+            onDismissRequest = { showHiddenServerDialog = false },
+            containerColor = HejiaColors.CardWhite,
+            shape = RoundedCornerShape(20.dp),
+            title = { Text("高级设置 · 服务器地址", fontSize = 16.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                WarmTextField(
+                    value = editingUrl,
+                    onValueChange = { editingUrl = it },
+                    label = "家庭服务器地址",
+                    placeholder = "http://120.53.118.246:8769",
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri)
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onUpdateServerUrl(editingUrl)
+                        showHiddenServerDialog = false
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = HejiaColors.PrimaryCoral)
+                ) {
+                    Text("保存", color = Color.White)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showHiddenServerDialog = false }) {
+                    Text("取消", color = HejiaColors.MutedTaupe)
+                }
+            }
+        )
     }
 }
 
@@ -340,6 +385,8 @@ private fun WarmTextField(
     label: String,
     placeholder: String,
     isPassword: Boolean = false,
+    isError: Boolean = false,
+    supportingText: String? = null,
     keyboardOptions: KeyboardOptions = KeyboardOptions.Default
 ) {
     OutlinedTextField(
@@ -347,14 +394,25 @@ private fun WarmTextField(
         onValueChange = onValueChange,
         label = { Text(label, fontSize = 13.sp) },
         placeholder = { Text(placeholder, fontSize = 13.sp, color = HejiaColors.MutedTaupe.copy(alpha = 0.7f)) },
+        supportingText = supportingText?.let {
+            {
+                Text(
+                    text = it,
+                    fontSize = 11.sp,
+                    color = if (isError) HejiaColors.RoseInk else HejiaColors.MutedTaupe
+                )
+            }
+        },
+        isError = isError,
         singleLine = true,
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
         keyboardOptions = if (isPassword) KeyboardOptions(keyboardType = KeyboardType.Password) else keyboardOptions,
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(14.dp),
         colors = OutlinedTextFieldDefaults.colors(
             focusedBorderColor = HejiaColors.PrimaryCoral,
             unfocusedBorderColor = HejiaColors.BorderWarm,
+            errorBorderColor = HejiaColors.RoseInk,
             focusedLabelColor = HejiaColors.PrimaryDark,
             unfocusedLabelColor = HejiaColors.MutedTaupe,
             cursorColor = HejiaColors.PrimaryCoral,

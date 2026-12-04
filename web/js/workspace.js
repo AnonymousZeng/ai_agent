@@ -904,7 +904,7 @@ function renderSettingsPane() {
         <strong>合家 · 家庭版（严格隐私隔离）</strong>
         <button type="button" class="btn sm primary" id="createFamilyInviteBtn">＋ 生成邀请码</button>
       </div>
-      <p class="sub">家人在 Android App 输入服务器地址 <code>${esc(location.origin)}</code> 与 24 小时邀请码即可加入，仅可见宝宝健康、家庭待办、菜篮子与家庭 AI，完全隔离你的投资与工作数据。</p>
+      <p class="sub">家人安装「合家」Android App 后，直接输入 24 小时邀请码注册英文账号与密码即可加入，无需填写服务器地址；仅可见宝宝健康、家庭待办、菜篮子与家庭 AI，完全隔离你的投资与工作数据。</p>
       ${
         fam.invites?.length
           ? `<div class="wrap">${fam.invites.map((iv) => `<span class="badge">有效邀请码：${esc(iv.code)}</span>`).join('')}</div>`
@@ -914,7 +914,7 @@ function renderSettingsPane() {
         ${(fam.members || [])
           .map(
             (m) => `<div class="row" style="font-size:13px">
-              <span>${esc(m.name)} <span class="badge ${m.role === 'owner' ? '' : 'warn'}">${m.role === 'owner' ? '管理员' : '家庭成员'}</span></span>
+              <span>${esc(m.name)}${m.username ? ` <span class="sub">(@${esc(m.username)})</span>` : ''} <span class="badge ${m.role === 'owner' ? '' : 'warn'}">${m.role === 'owner' ? '管理员' : '家庭成员'}</span></span>
               ${m.role !== 'owner' ? `<button type="button" class="btn sm danger" data-del-member="${m.id}">移除</button>` : '<span class="sub">本人</span>'}
             </div>`
           )

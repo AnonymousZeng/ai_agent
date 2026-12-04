@@ -7,9 +7,12 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import json
+import re
 import secrets
 import time
 from typing import Any
+
+_USERNAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{2,23}$")
 
 from app import auth
 from app.db import get_db
@@ -77,7 +80,7 @@ async def create_invite_code(owner_id: int, label: str = "家人", ttl_hours: in
 async def list_members_and_invites(owner_id: int) -> dict[str, Any]:
     now = int(time.time())
     async with get_db() as db:
-        cur = await db.execute("SELECT id, name, role, created_at FROM users ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, id ASC")
+        cur = await db.execute("SELECT id, name, username, role, created_at FROM users ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, id ASC")
         members = [dict(r) for r in await cur.fetchall()]
         cur2 = await db.execute(
             "SELECT code, label, expires_at, used_by, created_at FROM family_invites WHERE created_by = ? AND used_by IS NULL AND expires_at > ? ORDER BY created_at DESC LIMIT 10",
@@ -96,13 +99,22 @@ async def revoke_member(owner_id: int, member_id: int) -> bool:
         return cur.rowcount > 0
 
 
-async def join_by_invite(code: str, name: str, password: str, user_agent: str = "") -> dict[str, Any]:
+async def join_by_invite(
+    code: str,
+    username: str = "",
+    password: str = "",
+    name: str = "",
+    user_agent: str = "",
+) -> dict[str, Any]:
     clean_code = (code or "").strip().upper()
-    clean_name = (name or "").strip()[:32]
+    clean_username = (username or "").strip().lower()
+    clean_display = (name or "").strip()[:32]
     if not clean_code:
         raise ValueError("请输入家庭邀请码")
-    if not clean_name:
-        raise ValueError("请输入你的称呼（如 妈妈 / 外婆）")
+    if not clean_username:
+        raise ValueError("请设置英文登录账号（字母开头，3-24 位英文/数字/下划线）")
+    if not _USERNAME_RE.match(clean_username):
+        raise ValueError("登录账号须以英文字母开头，3-24 位，仅限字母、数字、下划线或连字符（如 mama）")
     if len(password or "") < 6:
         raise ValueError("登录密码至少需要 6 位")
 
@@ -116,33 +128,50 @@ async def join_by_invite(code: str, name: str, password: str, user_agent: str = 
         if not inv:
             raise ValueError("邀请码无效、已被使用或已过期，请让管理员重新生成")
 
-        cur_u = await db.execute("SELECT id FROM users WHERE name = ?", (clean_name,))
+        cur_u = await db.execute("SELECT id FROM users WHERE LOWER(username) = ?", (clean_username,))
         if await cur_u.fetchone():
-            raise ValueError(f"称呼「{clean_name}」已存在，请直接用账号登录或换一个称呼")
+            raise ValueError(f"英文账号「{clean_username}」已被注册，请直接登录或换一个账号")
+
+        display_name = clean_display or clean_username
+        cur_n = await db.execute("SELECT id FROM users WHERE name = ?", (display_name,))
+        if await cur_n.fetchone():
+            display_name = f"{display_name}({clean_username})"[:32]
 
         salt = secrets.token_hex(16)
         pw_hash = auth.hash_password(password, salt)
         cur_ins = await db.execute(
-            "INSERT INTO users(name, salt, passwd, role, created_at) VALUES (?, ?, ?, 'member', ?)",
-            (clean_name, salt, pw_hash, now),
+            "INSERT INTO users(name, username, salt, passwd, role, created_at) VALUES (?, ?, ?, ?, 'member', ?)",
+            (display_name, clean_username, salt, pw_hash, now),
         )
         uid = cur_ins.lastrowid
         await db.execute("UPDATE family_invites SET used_by = ? WHERE code = ?", (uid, clean_code))
         await db.commit()
 
     token = await auth.create_session(uid, user_agent=user_agent or "HejiaFamilyAndroid", ttl=FAMILY_SESSION_TTL)
-    return {"token": token, "user": {"id": uid, "name": clean_name, "role": "member"}}
+    return {
+        "token": token,
+        "user": {"id": uid, "name": display_name, "username": clean_username, "role": "member"},
+    }
 
 
-async def family_login(name: str, password: str, user_agent: str = "") -> dict[str, Any]:
-    clean_name = (name or "").strip()
+async def family_login(username: str = "", password: str = "", name: str = "", user_agent: str = "") -> dict[str, Any]:
+    ident = (username or name or "").strip()
+    if not ident:
+        raise ValueError("请输入登录账号")
+    ident_lower = ident.lower()
     async with get_db() as db:
-        cur = await db.execute("SELECT id, name, role, salt, passwd FROM users WHERE name = ?", (clean_name,))
+        cur = await db.execute(
+            "SELECT id, name, username, role, salt, passwd FROM users WHERE LOWER(username) = ? OR name = ? LIMIT 1",
+            (ident_lower, ident),
+        )
         row = await cur.fetchone()
     if not row or not auth.verify_password(password or "", row["salt"], row["passwd"]):
-        raise ValueError("称呼或密码不正确")
+        raise ValueError("账号或密码不正确")
     token = await auth.create_session(row["id"], user_agent=user_agent or "HejiaFamilyAndroid", ttl=FAMILY_SESSION_TTL)
-    return {"token": token, "user": {"id": row["id"], "name": row["name"], "role": row["role"]}}
+    return {
+        "token": token,
+        "user": {"id": row["id"], "name": row["name"], "username": row["username"] or "", "role": row["role"]},
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -281,7 +310,7 @@ async def get_family_home(user: dict[str, Any]) -> dict[str, Any]:
     todos = await list_family_todos(owner_id, limit=40)
     groceries = await list_groceries(owner_id, limit=60)
     async with get_db() as db:
-        cur = await db.execute("SELECT id, name, role FROM users ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, id ASC")
+        cur = await db.execute("SELECT id, name, username, role FROM users ORDER BY CASE WHEN role='owner' THEN 0 ELSE 1 END, id ASC")
         members = [dict(r) for r in await cur.fetchall()]
         cur2 = await db.execute(
             "SELECT id, sender_name, role, content, created_at FROM family_chat_messages WHERE owner_id = ? ORDER BY id DESC LIMIT 30",

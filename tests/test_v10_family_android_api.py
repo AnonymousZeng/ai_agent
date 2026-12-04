@@ -33,17 +33,33 @@ async def test_family_invite_strict_privacy_isolation_and_shared_space(owner_cli
     code = inv_res.json()["invite"]["code"]
     assert code.startswith("HJ-")
 
-    # 2. 妈妈用邀请码注册加入，获取长期 Bearer Token
+    # 2. 妈妈用邀请码注册英文账号 + 密码（校验非英文账号被拒，注册后支持英文账号后续登录）
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as app_client:
+        bad_res = await app_client.post(
+            "/api/family/join",
+            json={"code": code, "username": "妈妈123", "name": "妈妈", "password": "mompassword123"},
+        )
+        assert bad_res.status_code == 400
+
         join_res = await app_client.post(
             "/api/family/join",
-            json={"code": code, "name": "妈妈", "password": "mompassword123"},
+            json={"code": code, "username": "mama", "name": "妈妈", "password": "mompassword123"},
         )
         assert join_res.status_code == 200
         token = join_res.json()["token"]
         assert join_res.json()["user"]["role"] == "member"
+        assert join_res.json()["user"]["username"] == "mama"
         hdrs = {"Authorization": f"Bearer {token}"}
+
+        # 用英文账号 + 密码后续登录（大小写不敏感）
+        login_res = await app_client.post(
+            "/api/family/login",
+            json={"username": "MAMA", "password": "mompassword123"},
+        )
+        assert login_res.status_code == 200
+        assert login_res.json()["user"]["username"] == "mama"
+        assert login_res.json()["user"]["name"] == "妈妈"
 
         # 3. 严格隐私隔离验证：member 账号访问管理员任何私密接口都必须返回 403 Forbidden
         for private_path in (

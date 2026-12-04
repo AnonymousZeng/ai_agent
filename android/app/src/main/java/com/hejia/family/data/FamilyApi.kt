@@ -84,28 +84,28 @@ class FamilyApi(private val store: SessionStore) {
     }
 
     suspend fun joinByInvite(
-        serverUrl: String,
         inviteCode: String,
-        name: String,
+        username: String,
+        displayName: String,
         password: String
     ): AuthResult {
         val payload = JSONObject()
             .put("code", inviteCode.trim().uppercase())
-            .put("name", name.trim())
+            .put("username", username.trim().lowercase())
+            .put("name", displayName.trim())
             .put("password", password)
-        val res = executeJson("POST", "/api/family/join", payload, baseUrlOverride = serverUrl, withAuth = false)
+        val res = executeJson("POST", "/api/family/join", payload, withAuth = false)
         return parseAuth(res)
     }
 
     suspend fun login(
-        serverUrl: String,
-        name: String,
+        username: String,
         password: String
     ): AuthResult {
         val payload = JSONObject()
-            .put("name", name.trim())
+            .put("username", username.trim())
             .put("password", password)
-        val res = executeJson("POST", "/api/family/login", payload, baseUrlOverride = serverUrl, withAuth = false)
+        val res = executeJson("POST", "/api/family/login", payload, withAuth = false)
         return parseAuth(res)
     }
 
@@ -115,6 +115,7 @@ class FamilyApi(private val store: SessionStore) {
         val user = FamilyUser(
             id = userObj.optInt("id", store.userId),
             name = userObj.optString("name", store.userName),
+            username = userObj.optString("username", store.username),
             role = userObj.optString("role", store.userRole)
         )
 
@@ -122,6 +123,7 @@ class FamilyApi(private val store: SessionStore) {
             FamilyUser(
                 id = o.optInt("id"),
                 name = o.optString("name"),
+                username = o.optString("username"),
                 role = o.optString("role", "member")
             )
         }
@@ -273,6 +275,7 @@ class FamilyApi(private val store: SessionStore) {
             user = FamilyUser(
                 id = u.optInt("id"),
                 name = u.optString("name"),
+                username = u.optString("username"),
                 role = u.optString("role", "member")
             )
         )
