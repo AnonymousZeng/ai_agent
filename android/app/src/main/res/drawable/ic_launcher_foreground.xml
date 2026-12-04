@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Cozy home roof + warm heart inside -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M54,28 L28,50 C26.5,51.3 27.4,53.7 29.4,53.7 L34,53.7 L34,74 C34,76.8 36.2,79 39,79 L69,79 C71.8,79 74,76.8 74,74 L74,53.7 L78.6,53.7 C80.6,53.7 81.5,51.3 80,50 Z" />
+    <path
+        android:fillColor="#E07A5F"
+        android:pathData="M54,69.5 C54,69.5 43.5,62.8 43.5,56.2 C43.5,52.8 46.1,50.2 49.2,50.2 C51.2,50.2 53,51.3 54,52.9 C55,51.3 56.8,50.2 58.8,50.2 C61.9,50.2 64.5,52.8 64.5,56.2 C64.5,62.8 54,69.5 54,69.5 Z" />
+</vector>

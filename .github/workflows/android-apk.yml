@@ -1,0 +1,68 @@
+name: Build Hejia Family Android APK
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'android/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Accept Android SDK licenses
+        run: |
+          if [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          fi
+
+      - name: Assemble Debug APK
+        run: gradle -p android assembleDebug --no-daemon --stacktrace
+
+      - name: Copy APK to friendly filename
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/debug/app-debug.apk dist/hejia-family-debug.apk
+          ls -lh dist/hejia-family-debug.apk
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: hejia-family-debug-apk
+          path: dist/hejia-family-debug.apk
+          retention-days: 90
+
+      - name: Publish rolling Android Release for direct phone download
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: android-latest
+          name: "合家 · 家庭版 Android APK（最新构建）"
+          body: |
+            暖杏奶油家庭风原生 Android 客户端（Kotlin + Jetpack Compose）。
+
+            **安装步骤：**
+            1. 在安卓手机上直接下载下方 `hejia-family-debug.apk` 并安装（允许未知来源应用）。
+            2. 管理员先在 Web 端「设置 → 家庭成员与 Android App 邀请码」点击 `+ 生成邀请码`。
+            3. 打开 App 输入邀请码、家人称呼与登录密码即可加入（默认已填好云服务器地址）。
+          files: dist/hejia-family-debug.apk
+          make_latest: true
+        continue-on-error: true

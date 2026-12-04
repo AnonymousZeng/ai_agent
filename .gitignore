@@ -2,6 +2,12 @@
 __pycache__/
 *.pyc
 .pytest_cache/
-data/
+/data/
 .env
 .DS_Store
+android/.gradle/
+android/.idea/
+android/local.properties
+android/build/
+android/app/build/
+dist/
